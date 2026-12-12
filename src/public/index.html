@@ -149,6 +149,14 @@ const ICON_BG_MAP = Object.fromEntries(
   ICON_BG_OPTIONS.filter(o => o.hex).map(o => [o.key, o.hex])
 );
 
+// Favicon <img> load/error handler: on failure hide the image and show the sibling
+// .favicon-fallback icon instead, so the top-left button is never an empty box.
+function faviconLoaded(img, ok) {
+  img.classList.toggle('hidden', !ok);
+  const fb = img.parentElement && img.parentElement.querySelector('.favicon-fallback');
+  if (fb) fb.classList.toggle('hidden', ok);
+}
+
 // WIDGET — literal class strings used by the clock/weather card (Tailwind scanner)
 const WIDGET = {
   time: 'text-4xl font-bold tabular-nums leading-none',
@@ -164,11 +172,14 @@ const WIDGET = {
 <!-- Top bar -->
 <header id="topbar" class="sticky top-0 z-30 flex items-center justify-between px-3 sm:px-6 py-2.5 shadow-sm border-b border-transparent transition-colors backdrop-blur-md backdrop-saturate-150">
   <div class="flex items-center gap-2.5">
-    <!-- Favicon doubles as the widget-drawer toggle. /api/favicon always resolves
-         (uploaded favicon, or the bundled default), shown in cover mode. -->
+    <!-- Favicon doubles as the widget-drawer toggle. /api/favicon resolves to the
+         uploaded favicon or the bundled default, shown in cover mode. If the image
+         still fails to load, swap in an icon so the button never renders empty. -->
     <button id="sidebarToggle" title="Widgets"
       class="flex items-center justify-center w-8 h-8 -ml-0.5 rounded-lg overflow-hidden bg-white/10 hover:bg-white/20 ring-1 ring-white/15 transition-colors flex-shrink-0">
-      <img id="topbarFavicon" src="/api/favicon" alt="" class="w-full h-full object-cover">
+      <img id="topbarFavicon" src="/api/favicon" alt="" class="w-full h-full object-cover"
+        onload="faviconLoaded(this, true)" onerror="faviconLoaded(this, false)">
+      <svg class="favicon-fallback hidden w-4 h-4" fill="currentColor" aria-hidden="true"><use href="/bootstrap-icons.svg#grid-fill"/></svg>
     </button>
     <h1 id="dashTitle" class="text-lg font-semibold tracking-tight leading-none select-none"></h1>
   </div>
@@ -298,7 +309,9 @@ const WIDGET = {
               text-stone-900 dark:text-stone-50">
     <span class="flex items-center gap-2">
       <span class="flex items-center justify-center w-7 h-7 rounded-lg overflow-hidden ring-1 ring-stone-200 dark:ring-stone-700 flex-shrink-0">
-        <img src="/api/favicon" alt="" class="w-full h-full object-cover">
+        <img src="/api/favicon" alt="" class="w-full h-full object-cover"
+          onload="faviconLoaded(this, true)" onerror="faviconLoaded(this, false)">
+        <svg class="favicon-fallback hidden w-4 h-4" fill="currentColor" aria-hidden="true"><use href="/bootstrap-icons.svg#grid-fill"/></svg>
       </span>
       <span class="text-sm font-semibold tracking-tight">Widgets</span>
     </span>

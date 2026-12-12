@@ -8,6 +8,9 @@ RUN npm install
 COPY tailwind.config.js .
 COPY src/input.css src/input.css
 COPY src/public/index.html src/public/index.html
+# Bundled fallback served by /api/favicon when no custom favicon was uploaded.
+# Without it the top-left logo button rendered as an empty box.
+COPY src/public/default-favicon.png src/public/default-favicon.png
 
 # Vendor the Bootstrap Icons sprite (MIT) so the UI works with no external
 # requests — this dashboard is expected to run on isolated networks.
