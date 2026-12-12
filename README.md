@@ -25,6 +25,7 @@ A self-hosted homelab dashboard. Organize links into groups, monitor service upt
 - **PWA** - installable as a progressive web app
 - **Config export/import** - full JSON backup and restore
 - **Optional auth** - session-cookie login (7-day sessions) enabled by setting `AUTH_USER`/`AUTH_PASS`
+- **Optional SSO** - trust the user header from an auth proxy (Authelia, Authentik, oauth2-proxy) - see below
 
 ## Quick Start
 
@@ -64,7 +65,31 @@ volumes:
 | `ICONS_DIR`    | `/data/icons`        | Directory for cached dashboard icons             |
 | `AUTH_USER`    | _(unset)_            | Login username - auth disabled when blank        |
 | `AUTH_PASS`    | _(unset)_            | Login password - auth disabled when blank        |
+| `AUTH_PROXY_HEADER`    | _(unset)_    | Header an SSO proxy sets to the signed-in user, e.g. `Remote-User` - see below |
+| `AUTH_TRUSTED_PROXIES` | _(unset)_    | Comma-separated IPs/CIDRs the proxy connects from; the header is ignored from anywhere else |
+| `AUTH_PROXY_USERS`     | _(unset)_    | Optional comma-separated allow-list of proxy users; blank = any user the proxy names |
 | `SPLIT_LINKS`  | `false`              | Enable per-link **Mobile URL** - see below       |
+
+## SSO via an auth proxy
+
+If Tailboard sits behind a login proxy that sets the signed-in user in a header (Authelia
+or Authentik with forward auth, oauth2-proxy, ...), it can trust that header instead of
+asking for its own password:
+
+```yaml
+    environment:
+      - AUTH_PROXY_HEADER=Remote-User
+      - AUTH_TRUSTED_PROXIES=172.18.0.1/32   # where the proxy's requests come from
+      - AUTH_PROXY_USERS=alice,bob           # optional allow-list
+      - AUTH_USER=admin                       # optional: keep password login as a fallback
+      - AUTH_PASS=changeme
+```
+
+- The header only counts when the request comes from `AUTH_TRUSTED_PROXIES`. Make sure the
+  proxy removes any copy of the header sent by the browser.
+- With proxy auth alone (no `AUTH_USER`/`AUTH_PASS`), requests without a trusted header get
+  401 and are not offered a login form.
+- Proxy users don't see *Sign out*; they sign out at the SSO portal.
 
 ## Split Links (desktop / mobile)
 

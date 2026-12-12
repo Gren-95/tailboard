@@ -5,6 +5,7 @@ const path = require('path');
 const fs = require('fs');
 const { randomUUID, timingSafeEqual, randomBytes } = require('crypto');
 const http  = require('node:http');
+const net   = require('node:net');
 const https = require('node:https');
 
 const app = express();
@@ -21,6 +22,44 @@ const FAVICON_MIME = FAVICON_FILE + '.mime';
 
 const AUTH_USER = (process.env.AUTH_USER || '').trim();
 const AUTH_PASS = (process.env.AUTH_PASS || '').trim();
+const PASSWORD_AUTH = !!(AUTH_USER && AUTH_PASS);
+
+// ─── Proxy auth (optional) ────────────────────────────────────────────────────
+// Behind an SSO proxy (Authelia, Authentik, oauth2-proxy...) that puts the logged-in
+// user in a header, trust that header instead of asking for the password again.
+// The header is only believed when the request comes from AUTH_TRUSTED_PROXIES, and
+// (if set) only for the users in AUTH_PROXY_USERS. The proxy must strip any copy of
+// the header sent by clients.
+const AUTH_PROXY_HEADER = (process.env.AUTH_PROXY_HEADER || '').trim().toLowerCase();
+const AUTH_PROXY_USERS = new Set((process.env.AUTH_PROXY_USERS || '')
+  .split(',').map(u => u.trim()).filter(Boolean));
+const trustedProxies = new net.BlockList();
+let trustedProxyCount = 0;
+for (const entry of (process.env.AUTH_TRUSTED_PROXIES || '').split(',').map(e => e.trim()).filter(Boolean)) {
+  const [addr, bits] = entry.split('/');
+  const type = net.isIPv6(addr) ? 'ipv6' : 'ipv4';
+  if (!net.isIP(addr)) { console.warn(`AUTH_TRUSTED_PROXIES: ignoring "${entry}"`); continue; }
+  trustedProxies.addSubnet(addr, bits ? Number(bits) : (type === 'ipv6' ? 128 : 32), type);
+  trustedProxyCount++;
+}
+const PROXY_AUTH = !!(AUTH_PROXY_HEADER && trustedProxyCount);
+if (AUTH_PROXY_HEADER && !trustedProxyCount) {
+  console.warn('AUTH_PROXY_HEADER is set but AUTH_TRUSTED_PROXIES is empty; proxy auth stays off');
+}
+const AUTH_ENABLED = PASSWORD_AUTH || PROXY_AUTH;
+
+/** The user named by a trusted proxy, or null. */
+function proxyUser(req) {
+  if (!PROXY_AUTH) return null;
+  let addr = req.socket.remoteAddress || '';
+  if (addr.startsWith('::ffff:')) addr = addr.slice(7);  // IPv4-mapped IPv6
+  const type = net.isIPv6(addr) ? 'ipv6' : 'ipv4';
+  if (!net.isIP(addr) || !trustedProxies.check(addr, type)) return null;
+  const user = String(req.headers[AUTH_PROXY_HEADER] || '').trim();
+  if (!user) return null;
+  if (AUTH_PROXY_USERS.size && !AUTH_PROXY_USERS.has(user)) return null;
+  return user;
+}
 
 // ─── Split links (optional) ───────────────────────────────────────────────────
 // When SPLIT_LINKS is on, each link may carry a second `mobileUrl` used instead of
@@ -58,7 +97,9 @@ function getCookie(req, name) {
 }
 
 function isAuthenticated(req) {
-  if (!AUTH_USER || !AUTH_PASS) return true;
+  if (!AUTH_ENABLED) return true;
+  if (proxyUser(req)) return true;
+  if (!PASSWORD_AUTH) return false;
   const tok = getCookie(req, SESSION_COOKIE);
   const exp = tok && sessions.get(tok);
   return !!(exp && exp > Date.now());
@@ -107,13 +148,16 @@ function loginHtml(errorMsg) {
 
 // Login / logout routes registered BEFORE auth middleware so they're always reachable
 app.get('/login', (req, res) => {
-  if (!AUTH_USER || !AUTH_PASS) return res.redirect('/');
-  if (isAuthenticated(req)) return res.redirect('/');
+  if (!AUTH_ENABLED || isAuthenticated(req)) return res.redirect('/');
+  if (!PASSWORD_AUTH) {
+    return res.status(401).type('text/plain').send('Not signed in. Tailboard expects you to sign in through your login proxy.');
+  }
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   res.send(loginHtml(''));
 });
 
 app.post('/login', express.urlencoded({ extended: false }), (req, res) => {
+  if (!PASSWORD_AUTH) return res.redirect('/login');
   const u = String(req.body.username || '');
   const p = String(req.body.password || '');
   if (safeEq(u, AUTH_USER) && safeEq(p, AUTH_PASS)) {
@@ -128,7 +172,7 @@ app.post('/login', express.urlencoded({ extended: false }), (req, res) => {
 });
 
 app.get('/logout', (req, res) => {
-  if (!AUTH_USER || !AUTH_PASS) return res.redirect('/');
+  if (!PASSWORD_AUTH) return res.redirect('/');
   const tok = getCookie(req, SESSION_COOKIE);
   if (tok) sessions.delete(tok);
   res.setHeader('Set-Cookie',
@@ -138,7 +182,7 @@ app.get('/logout', (req, res) => {
 
 // ─── Auth middleware ───────────────────────────────────────────────────────────
 
-if (AUTH_USER && AUTH_PASS) {
+if (AUTH_ENABLED) {
   app.use((req, res, next) => {
     if (req.path === '/health') return next();
     if (isAuthenticated(req)) return next();
@@ -318,7 +362,10 @@ app.get('/api/status', (req, res) => {
 });
 
 app.get('/api/auth', (req, res) => {
-  res.json({ enabled: !!(AUTH_USER && AUTH_PASS) });
+  const viaProxy = proxyUser(req);
+  // `enabled` drives the Sign-out menu item, which only makes sense for password sessions;
+  // proxy users sign out at their SSO portal.
+  res.json({ enabled: PASSWORD_AUTH && !viaProxy, proxy: !!viaProxy, user: viaProxy || null });
 });
 
 // Env-derived feature flags. Kept out of /api/config because that is user-editable

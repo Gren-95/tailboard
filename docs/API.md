@@ -1,6 +1,6 @@
 # API
 
-All endpoints require authentication when `AUTH_USER`/`AUTH_PASS` are set.
+All endpoints require authentication when `AUTH_USER`/`AUTH_PASS` or proxy auth (`AUTH_PROXY_HEADER` + `AUTH_TRUSTED_PROXIES`) are set.
 
 | Method | Path                              | Description                          |
 |--------|-----------------------------------|--------------------------------------|
