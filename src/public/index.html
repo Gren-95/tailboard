@@ -380,7 +380,7 @@ const WIDGET = {
 <script>
 // ─── State ──────────────────────────────────────────────────────────────────
 
-let state = { config: null, editMode: false, activeTag: null, features: { splitLinks: false } };
+let state = { config: null, editMode: false, activeTag: null, features: { splitLinks: false }, auth: null };
 
 // Drag-and-drop tracking
 let dnd = { type: null, id: null, groupId: null };
@@ -424,13 +424,61 @@ async function api(method, path, body) {
   return res.json();
 }
 
+// ─── Roles ───────────────────────────────────────────────────────────────────
+// A viewer (non-admin user when AUTH_ADMINS is set) gets a read-only dashboard
+// of what was shared with them. The server enforces this; the UI just hides the
+// controls that would fail.
+
+function isViewer() {
+  return !!(state.auth && state.auth.role === 'viewer');
+}
+
+// Viewers can't write the shared config, so their display toggles (theme, view,
+// clock, collapsed groups…) are kept in this browser instead.
+const VIEWER_PREFS_KEY = 'tbViewerPrefs';
+const VIEWER_PREF_FIELDS = ['darkMode', 'viewMode', 'showClock', 'showWeather', 'showFilters', 'hiddenNotes'];
+
+function viewerPrefs() {
+  try { return JSON.parse(localStorage.getItem(VIEWER_PREFS_KEY)) || {}; } catch { return {}; }
+}
+
+function setViewerPrefs(patch) {
+  try { localStorage.setItem(VIEWER_PREFS_KEY, JSON.stringify({ ...viewerPrefs(), ...patch })); } catch {}
+}
+
+function applyViewerPrefs(cfg) {
+  const prefs = viewerPrefs();
+  VIEWER_PREF_FIELDS.forEach(k => { if (prefs[k] !== undefined) cfg[k] = prefs[k]; });
+  const collapsed = prefs.collapsed || {};
+  (cfg.groups || []).forEach(g => { if (collapsed[g.id] !== undefined) g.collapsed = collapsed[g.id]; });
+}
+
+/** Save top-level display settings: to the server for admins, locally for viewers. */
+async function saveConfigPatch(patch) {
+  if (isViewer()) { setViewerPrefs(patch); return; }
+  await api('PUT', '/api/config', patch);
+}
+
+function applyAuthUi() {
+  const a = state.auth || {};
+  // Sign-out only makes sense for password sessions; proxy users sign out at their SSO portal.
+  document.getElementById('menuLogout').classList.toggle('hidden', !a.enabled);
+  document.getElementById('menuLogoutSep').classList.toggle('hidden', !a.enabled);
+}
+
 async function reload() {
   const container = document.getElementById('groupsContainer');
   const spinner   = document.getElementById('pageSpinner');
   if (container) container.style.opacity = '0.35';
   if (spinner)   spinner.classList.remove('hidden');
   try {
+    // Role first, so the first render already hides edit controls for viewers.
+    if (!state.auth) {
+      try { state.auth = await api('GET', '/api/auth'); } catch (_) { state.auth = {}; }
+      applyAuthUi();
+    }
     state.config = await api('GET', '/api/config');
+    if (isViewer()) applyViewerPrefs(state.config);
     // Env-derived flags; a failure here must not stop the dashboard rendering.
     try { state.features = await api('GET', '/api/features'); } catch (_) {}
     render();
@@ -706,6 +754,11 @@ function applyBase(palette) {
       notesContainer.appendChild(btn);
     });
   }
+
+  // Viewers are read-only: no edit mode, no settings.
+  const viewer = isViewer();
+  document.getElementById('menuEdit')?.classList.toggle('hidden', viewer);
+  document.getElementById('menuSettings')?.classList.toggle('hidden', viewer);
 
   const meta = document.getElementById('metaThemeColor');
   if (meta) meta.content = PALETTE_HEX[palette] || '#57534e';
@@ -1102,6 +1155,13 @@ function render() {
   // Favicon/logo button is always visible; just don't leave an empty drawer open.
   if (useSidebar && sidebar.childElementCount === 0) setSidebar(false);
 
+  if (isViewer() && container.childElementCount === 0 && !(sidebar && sidebar.childElementCount)) {
+    const empty = document.createElement('p');
+    empty.className = `p-6 text-sm italic ${FIXED.sub}`;
+    empty.textContent = 'Nothing has been shared with you yet.';
+    container.appendChild(empty);
+  }
+
   renderPinned();
   renderTagFilterBar();
   applyBackground(cfg.background);
@@ -1387,6 +1447,7 @@ function renderGroupCard(group) {
   titleSpan.className = 'font-semibold text-sm tracking-wide truncate';
   titleSpan.textContent = group.name;
   leftSide.appendChild(titleSpan);
+  if (state.editMode && group.share) leftSide.appendChild(mkShareBadge(group.share, 'w-3.5 h-3.5 flex-shrink-0 opacity-80'));
 
   const rightControls = document.createElement('div');
   rightControls.className = 'flex items-center gap-1 flex-shrink-0';
@@ -1403,6 +1464,14 @@ function renderGroupCard(group) {
   header.appendChild(leftSide);
   header.appendChild(rightControls);
   header.addEventListener('click', async () => {
+    if (isViewer()) {
+      // Viewers can't write the shared config; remember collapse state locally.
+      group.collapsed = !group.collapsed;
+      setViewerPrefs({ collapsed: { ...(viewerPrefs().collapsed || {}), [group.id]: group.collapsed } });
+      render();
+      applyStatusDots();
+      return;
+    }
     await api('PUT', `/api/groups/${group.id}`, { collapsed: !group.collapsed });
     await reload();
   });
@@ -1512,6 +1581,7 @@ function renderGroupCard(group) {
         badge.textContent = `[${link.hotkey.toUpperCase()}]`;
         nameEl.appendChild(badge);
       }
+      if (state.editMode && link.share) nameEl.appendChild(mkShareBadge(link.share, `inline-block ml-1.5 w-3 h-3 align-baseline ${b.sub}`));
       textWrap.appendChild(nameEl);
       if (link.description && !isList) {
         const desc = document.createElement('div');
@@ -1881,6 +1951,112 @@ function mkBtn(label, title, cls, handler) {
   return btn;
 }
 
+// ─── Sharing controls (admins) ────────────────────────────────────────────────
+// share: absent → admins only, { all: true } → everyone, { users: [...] } → those
+// users. Links may also be absent (inherit the group) or { users: [] } (admins only
+// inside a shared group).
+
+function shareSummary(share) {
+  if (!share) return 'Only admins';
+  if (share.all) return 'Everyone';
+  return (share.users && share.users.length) ? share.users.join(', ') : 'Only admins';
+}
+
+/** Small icon marking a shared item in edit mode; hover shows who can see it. */
+function mkShareBadge(share, cls) {
+  const restricted = !share.all && !(share.users && share.users.length);
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', cls);
+  svg.setAttribute('fill', 'currentColor');
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  use.setAttribute('href', `/bootstrap-icons.svg#${restricted ? 'lock-fill' : 'people-fill'}`);
+  svg.appendChild(use);
+  const t = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+  t.textContent = `Visible to: ${shareSummary(share)}`;
+  svg.appendChild(t);
+  return svg;
+}
+
+/**
+ * "Visible to" picker for edit modals. Returns { el, extend(payload) }; extend()
+ * adds `share` to the save payload (null clears it). When sharing is off (no
+ * AUTH_ADMINS, or not an admin) the control is empty and extend() leaves the
+ * payload alone, so whatever `share` the item has is kept.
+ */
+function mkShareControl(share, forLink) {
+  const b = FIXED;
+  const wrap = document.createElement('div');
+  if (!(state.auth && state.auth.sharing)) return { el: wrap, extend: p => p };
+
+  const label = mkLabel('Visible to', b.sub);
+  label.className += ' mt-3 block';
+  wrap.appendChild(label);
+
+  const select = document.createElement('select');
+  select.className = `w-full px-3 py-2 rounded-lg text-sm border ${b.card} ${b.text} focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-all`;
+  const modes = forLink
+    ? [['inherit', 'Same as group'], ['admins', 'Only admins'], ['all', 'Everyone'], ['users', 'Specific users']]
+    : [['admins', 'Only admins'], ['all', 'Everyone'], ['users', 'Specific users']];
+  const current = !share ? (forLink ? 'inherit' : 'admins')
+    : share.all ? 'all'
+    : (share.users && share.users.length) ? 'users' : 'admins';
+  modes.forEach(([val, text]) => {
+    const opt = document.createElement('option');
+    opt.value = val;
+    opt.textContent = text;
+    opt.selected = val === current;
+    select.appendChild(opt);
+  });
+  wrap.appendChild(select);
+
+  // Known users from AUTH_PROXY_USERS, plus anyone the item is already shared with.
+  const known = [...new Set([...(state.auth.users || []), ...((share && share.users) || [])])];
+  const usersBox = document.createElement('div');
+  usersBox.className = 'mt-2 flex flex-col gap-1.5';
+  const checks = known.map(name => {
+    const row = document.createElement('label');
+    row.className = `flex items-center gap-2 text-sm cursor-pointer ${b.text}`;
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.className = 'rounded';
+    cb.value = name;
+    cb.checked = !!(share && share.users && share.users.includes(name));
+    row.appendChild(cb);
+    row.appendChild(document.createTextNode(name));
+    usersBox.appendChild(row);
+    return cb;
+  });
+  const otherInput = mkInput('', known.length ? 'Other users (comma-separated)' : 'Usernames (comma-separated)', b);
+  usersBox.appendChild(otherInput);
+  wrap.appendChild(usersBox);
+
+  const hint = document.createElement('p');
+  hint.className = `text-xs mt-1 ${b.sub}`;
+  hint.textContent = forLink
+    ? 'Admins always see everything. A link shared on its own shows its group to those users too.'
+    : 'Admins always see everything.';
+  wrap.appendChild(hint);
+
+  const sync = () => usersBox.classList.toggle('hidden', select.value !== 'users');
+  select.addEventListener('change', sync);
+  sync();
+
+  const value = () => {
+    const mode = select.value;
+    if (mode === 'inherit') return null;
+    if (mode === 'all') return { all: true };
+    const users = mode === 'users' ? [...new Set([
+      ...checks.filter(c => c.checked).map(c => c.value),
+      ...otherInput.value.split(',').map(u => u.trim()).filter(Boolean),
+    ])] : [];
+    if (users.length) return { users };
+    // Nobody picked → admins only. Links need that spelled out, else they'd inherit.
+    return forLink ? { users: [] } : null;
+  };
+  return { el: wrap, extend: p => ({ ...p, share: value() }) };
+}
+
 function mkCardSpinner() {
   const wrap = document.createElement('div');
   wrap.className = 'flex items-center justify-center py-6';
@@ -2109,6 +2285,7 @@ document.addEventListener('keydown', e => {
     const tag = document.activeElement ? document.activeElement.tagName : '';
     if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
       e.preventDefault();
+      if (isViewer()) return;
       state.editMode = !state.editMode;
       render();
       return;
@@ -2207,6 +2384,9 @@ function openGroupModal(group) {
   if (group && group.icon) updateGrpIconPreview();
   wrap.appendChild(iconRow);
 
+  const shareCtl = mkShareControl(group && group.share, false);
+  wrap.appendChild(shareCtl.el);
+
   const footer = document.createElement('div');
   footer.className = 'flex justify-end gap-2 mt-6';
   const cancelBtn = document.createElement('button');
@@ -2224,10 +2404,11 @@ function openGroupModal(group) {
     const name = nameInput.value.trim();
     const icon = iconInput.value.trim().replace(/[^a-z0-9-]/g, '');
     if (!name) { nameInput.focus(); return; }
+    const payload = shareCtl.extend({ name, accent: selectedAccent, icon });
     if (group) {
-      await api('PUT', `/api/groups/${group.id}`, { name, accent: selectedAccent, icon });
+      await api('PUT', `/api/groups/${group.id}`, payload);
     } else {
-      await api('POST', '/api/groups', { name, accent: selectedAccent, icon });
+      await api('POST', '/api/groups', payload);
     }
     closeModal();
     await reload();
@@ -2637,6 +2818,9 @@ function openLinkModal(groupId, link) {
     wrap.appendChild(groupSelect);
   }
 
+  const shareCtl = mkShareControl(link && link.share, true);
+  wrap.appendChild(shareCtl.el);
+
   const footer = document.createElement('div');
   footer.className = 'flex justify-end gap-2 mt-6';
   const cancelBtn = document.createElement('button');
@@ -2655,7 +2839,7 @@ function openLinkModal(groupId, link) {
     const url = urlInput.value.trim();
     if (!name) { nameInput.focus(); return; }
     if (!url) { urlInput.focus(); return; }
-    const payload = {
+    const payload = shareCtl.extend({
       name, url,
       altUrls: altInputs.map(i => i.value.trim()).filter(Boolean).slice(0, 5),
       mobileUrl: mobileUrlInput.value.trim(),
@@ -2669,7 +2853,7 @@ function openLinkModal(groupId, link) {
       pinned:  pinnedCheck.checked,
       hotkey: hotkeyInput.value.trim().slice(0,1).toLowerCase().replace(/[^a-z0-9]/g,''),
       tags:   tagsInput.value.split(',').map(t => t.trim().toLowerCase()).filter(Boolean).slice(0, 10),
-    };
+    });
     if (link) {
       if (targetGroupId !== groupId) {
         // Move to new group first, then update fields
@@ -3083,7 +3267,8 @@ function renderSearchResults(query) {
   if (matches.length === 0) {
     const empty = document.createElement('li');
     empty.className = 'px-4 py-8 text-sm text-center text-stone-400 dark:text-stone-500';
-    empty.textContent = query ? 'No links match your search.' : 'No links yet — add some in edit mode.';
+    empty.textContent = query ? 'No links match your search.'
+      : isViewer() ? 'No links have been shared with you yet.' : 'No links yet — add some in edit mode.';
     list.appendChild(empty);
     return;
   }
@@ -3401,6 +3586,7 @@ function renderNoteCard(note) {
   function rebuildNoteBody() {
     body.innerHTML = renderMd(note.content || '');
     body.querySelectorAll('input[type=checkbox][data-cb-line]').forEach(cb => {
+      if (isViewer()) { cb.disabled = true; cb.style.cursor = 'default'; return; }
       cb.addEventListener('change', async () => {
         const lineIdx = parseInt(cb.dataset.cbLine, 10);
         const lines = (note.content || '').split('\n');
@@ -3641,6 +3827,9 @@ function openNoteModal(note) {
   contentArea.className = `w-full px-3 py-2 rounded-lg text-sm border ${b.card} ${b.text} focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-all resize-y font-mono`;
   wrap.appendChild(contentArea);
 
+  const shareCtl = mkShareControl(note && note.share, false);
+  wrap.appendChild(shareCtl.el);
+
   const footer = document.createElement('div');
   footer.className = 'flex justify-end gap-2 mt-6';
   const cancelBtn = document.createElement('button');
@@ -3658,9 +3847,9 @@ function openNoteModal(note) {
     const t = titleInput.value.trim() || 'Notes';
     const c = contentArea.value.trim();
     if (note) {
-      await api('PUT', `/api/notes/${note.id}`, { title: t, content: c, accent: selectedAccent });
+      await api('PUT', `/api/notes/${note.id}`, shareCtl.extend({ title: t, content: c, accent: selectedAccent }));
     } else {
-      await api('POST', '/api/notes', { title: t, content: c, accent: selectedAccent });
+      await api('POST', '/api/notes', shareCtl.extend({ title: t, content: c, accent: selectedAccent }));
     }
     closeModal();
     await reload();
@@ -3729,6 +3918,9 @@ function openFeedModal(feed) {
   });
   wrap.appendChild(maxRow);
 
+  const shareCtl = mkShareControl(feed && feed.share, false);
+  wrap.appendChild(shareCtl.el);
+
   const footer = document.createElement('div');
   footer.className = 'flex justify-end gap-2 mt-6';
   const cancelBtn = document.createElement('button');
@@ -3747,9 +3939,9 @@ function openFeedModal(feed) {
     const u = urlInput.value.trim();
     if (!u) { urlInput.focus(); return; }
     if (feed) {
-      await api('PUT', `/api/feeds/${feed.id}`, { title: t, url: u, maxItems: selectedMax, accent: selectedAccent });
+      await api('PUT', `/api/feeds/${feed.id}`, shareCtl.extend({ title: t, url: u, maxItems: selectedMax, accent: selectedAccent }));
     } else {
-      await api('POST', '/api/feeds', { title: t, url: u, maxItems: selectedMax, accent: selectedAccent });
+      await api('POST', '/api/feeds', shareCtl.extend({ title: t, url: u, maxItems: selectedMax, accent: selectedAccent }));
     }
     closeModal();
     await reload();
@@ -3818,6 +4010,9 @@ function openIframeModal(iframe) {
   });
   wrap.appendChild(heightRow);
 
+  const shareCtl = mkShareControl(iframe && iframe.share, false);
+  wrap.appendChild(shareCtl.el);
+
   const footer = document.createElement('div');
   footer.className = 'flex justify-end gap-2 mt-6';
   const cancelBtn = document.createElement('button');
@@ -3836,9 +4031,9 @@ function openIframeModal(iframe) {
     const u = urlInput.value.trim();
     if (!u) { urlInput.focus(); return; }
     if (iframe) {
-      await api('PUT', `/api/iframes/${iframe.id}`, { title: t, url: u, height: selectedHeight, accent: selectedAccent });
+      await api('PUT', `/api/iframes/${iframe.id}`, shareCtl.extend({ title: t, url: u, height: selectedHeight, accent: selectedAccent }));
     } else {
-      await api('POST', '/api/iframes', { title: t, url: u, height: selectedHeight, accent: selectedAccent });
+      await api('POST', '/api/iframes', shareCtl.extend({ title: t, url: u, height: selectedHeight, accent: selectedAccent }));
     }
     closeModal();
     await reload();
@@ -3947,6 +4142,9 @@ function openCountdownModal(cd) {
   const descInput = mkInput(cd?.description || '', 'Short note…', b);
   wrap.appendChild(descInput);
 
+  const shareCtl = mkShareControl(cd && cd.share, false);
+  wrap.appendChild(shareCtl.el);
+
   const footer = document.createElement('div');
   footer.className = 'flex justify-end gap-2 mt-6';
   const cancelBtn = document.createElement('button');
@@ -3961,8 +4159,9 @@ function openCountdownModal(cd) {
     const t = titleInput.value.trim() || 'Countdown';
     const d = dateInput.value;
     if (!d) { dateInput.focus(); return; }
-    if (cd) { await api('PUT', `/api/countdowns/${cd.id}`, { title: t, targetDate: d, description: descInput.value.trim(), accent: selectedAccent }); }
-    else    { await api('POST', '/api/countdowns', { title: t, targetDate: d, description: descInput.value.trim(), accent: selectedAccent }); }
+    const payload = shareCtl.extend({ title: t, targetDate: d, description: descInput.value.trim(), accent: selectedAccent });
+    if (cd) { await api('PUT', `/api/countdowns/${cd.id}`, payload); }
+    else    { await api('POST', '/api/countdowns', payload); }
     closeModal(); await reload();
   };
   footer.appendChild(saveBtn);
@@ -4087,6 +4286,9 @@ function openCalendarModal(cal) {
   });
   wrap.appendChild(maxRow);
 
+  const shareCtl = mkShareControl(cal && cal.share, false);
+  wrap.appendChild(shareCtl.el);
+
   const footer = document.createElement('div');
   footer.className = 'flex justify-end gap-2 mt-6';
   const cancelBtn = document.createElement('button');
@@ -4101,8 +4303,9 @@ function openCalendarModal(cal) {
     const t = titleInput.value.trim() || 'Calendar';
     const u = urlInput.value.trim();
     if (!u) { urlInput.focus(); return; }
-    if (cal) { await api('PUT', `/api/calendars/${cal.id}`, { title: t, url: u, maxItems: selectedMax, accent: selectedAccent }); }
-    else     { await api('POST', '/api/calendars', { title: t, url: u, maxItems: selectedMax, accent: selectedAccent }); }
+    const payload = shareCtl.extend({ title: t, url: u, maxItems: selectedMax, accent: selectedAccent });
+    if (cal) { await api('PUT', `/api/calendars/${cal.id}`, payload); }
+    else     { await api('POST', '/api/calendars', payload); }
     closeModal(); await reload();
   };
   footer.appendChild(saveBtn);
@@ -4137,7 +4340,7 @@ function openKeybindsModal() {
     { keys: ['⌃−', '⌘−'], desc: 'Zoom out' },
     { keys: ['⌃0', '⌘0'], desc: 'Reset zoom' },
     { keys: ['↵'],         desc: 'Open focused link' },
-  ];
+  ].filter(s => !(isViewer() && s.desc === 'Toggle edit mode'));
 
   const navTable = document.createElement('div');
   navTable.className = 'space-y-2 mb-4';
@@ -4173,7 +4376,7 @@ function openKeybindsModal() {
 
   const linkHint = document.createElement('p');
   linkHint.className = `text-xs mb-3 ${b.sub}`;
-  linkHint.textContent = 'Assigned in Edit mode → link ✎';
+  linkHint.textContent = isViewer() ? 'Press the key on the dashboard to open the link.' : 'Assigned in Edit mode → link ✎';
   wrap.appendChild(linkHint);
 
   const allLinks = (state.config?.groups || []).flatMap(g => g.links).filter(l => l.hotkey);
@@ -4220,7 +4423,7 @@ document.getElementById('menuTheme').addEventListener('click', async () => {
   state.config.darkMode = dark;
   applyTheme(dark);
   closeMenu();
-  await api('PUT', '/api/config', { darkMode: dark });
+  await saveConfigPatch({ darkMode: dark });
 });
 
 document.getElementById('menuBtn').addEventListener('click', e => {
@@ -4236,11 +4439,13 @@ document.getElementById('menuSearch').addEventListener('click', () => {
 
 document.getElementById('menuSettings').addEventListener('click', () => {
   closeMenu();
+  if (isViewer()) return;
   openSettingsModal();
 });
 
 document.getElementById('menuEdit').addEventListener('click', () => {
   closeMenu();
+  if (isViewer()) return;
   state.editMode = !state.editMode;
   render();
 });
@@ -4253,7 +4458,7 @@ document.getElementById('menuShortcuts').addEventListener('click', () => {
 document.getElementById('menuViewToggle').addEventListener('click', async () => {
   closeMenu();
   const next = state.config.viewMode === 'list' ? 'grid' : 'list';
-  await api('PUT', '/api/config', { viewMode: next });
+  await saveConfigPatch({ viewMode: next });
   state.config.viewMode = next;
   render();
 });
@@ -4261,7 +4466,7 @@ document.getElementById('menuViewToggle').addEventListener('click', async () => 
 document.getElementById('menuClockToggle').addEventListener('click', async () => {
   closeMenu();
   const next = !state.config.showClock;
-  await api('PUT', '/api/config', { showClock: next });
+  await saveConfigPatch({ showClock: next });
   state.config.showClock = next;
   render();
 });
@@ -4269,7 +4474,7 @@ document.getElementById('menuClockToggle').addEventListener('click', async () =>
 document.getElementById('menuWeatherToggle').addEventListener('click', async () => {
   closeMenu();
   const next = !state.config.showWeather;
-  await api('PUT', '/api/config', { showWeather: next });
+  await saveConfigPatch({ showWeather: next });
   state.config.showWeather = next;
   render();
   if (next) fetchWeather();
@@ -4278,7 +4483,7 @@ document.getElementById('menuWeatherToggle').addEventListener('click', async () 
 document.getElementById('menuFiltersToggle').addEventListener('click', async () => {
   closeMenu();
   const next = !state.config.showFilters;
-  await api('PUT', '/api/config', { showFilters: next });
+  await saveConfigPatch({ showFilters: next });
   state.config.showFilters = next;
   if (!next) state.activeTag = null;
   render();
@@ -4290,7 +4495,7 @@ async function toggleNoteVisibility(noteId) {
   if (hidden.has(noteId)) hidden.delete(noteId);
   else hidden.add(noteId);
   const next = Array.from(hidden);
-  await api('PUT', '/api/config', { hiddenNotes: next });
+  await saveConfigPatch({ hiddenNotes: next });
   state.config.hiddenNotes = next;
   render();
 }
@@ -4362,13 +4567,6 @@ window.addEventListener('resize', () => {
   }, 150);
 });
 
-// Show sign-out in menu if auth is enabled
-api('GET', '/api/auth').then(({ enabled }) => {
-  if (enabled) {
-    document.getElementById('menuLogout').classList.remove('hidden');
-    document.getElementById('menuLogoutSep').classList.remove('hidden');
-  }
-}).catch(() => {});
 </script>
 
 </body>
