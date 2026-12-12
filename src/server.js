@@ -48,6 +48,16 @@ if (AUTH_PROXY_HEADER && !trustedProxyCount) {
 }
 const AUTH_ENABLED = PASSWORD_AUTH || PROXY_AUTH;
 
+// ─── Roles (optional) ─────────────────────────────────────────────────────────
+// AUTH_ADMINS lists the proxy users allowed to edit. Everyone else who gets in is a
+// read-only viewer that only sees what was shared with them. Unset/empty keeps the
+// old behaviour: every signed-in user is an admin. The password-login user is
+// always an admin.
+const AUTH_ADMINS = new Set((process.env.AUTH_ADMINS || '')
+  .split(',').map(u => u.trim()).filter(Boolean));
+// Sharing only means something when some users can end up as viewers.
+const SHARING_ENABLED = PROXY_AUTH && AUTH_ADMINS.size > 0;
+
 /** The user named by a trusted proxy, or null. */
 function proxyUser(req) {
   if (!PROXY_AUTH) return null;
@@ -103,6 +113,22 @@ function isAuthenticated(req) {
   const tok = getCookie(req, SESSION_COOKIE);
   const exp = tok && sessions.get(tok);
   return !!(exp && exp > Date.now());
+}
+
+/**
+ * Who is making the request: { name, admin }. Proxy identity wins over a session
+ * cookie, matching isAuthenticated(). Without auth everyone is an admin.
+ * Only meaningful for requests that already passed the auth middleware.
+ */
+function requestUser(req) {
+  if (req._tbUser) return req._tbUser;
+  let u;
+  const viaProxy = proxyUser(req);
+  if (!AUTH_ENABLED)  u = { name: null, admin: true };
+  else if (viaProxy)  u = { name: viaProxy, admin: !AUTH_ADMINS.size || AUTH_ADMINS.has(viaProxy) };
+  else                u = { name: AUTH_USER || null, admin: true };  // password session
+  req._tbUser = u;
+  return u;
 }
 
 function loginHtml(errorMsg) {
@@ -191,6 +217,21 @@ if (AUTH_ENABLED) {
   });
 }
 
+// ─── Role guard ────────────────────────────────────────────────────────────────
+// Viewers are read-only: every mutating API call (and the full-config export,
+// which contains everything plus secrets) is admin-only. One guard here instead
+// of a check in each route, so new routes are protected by default.
+app.use('/api', (req, res, next) => {
+  const write = req.method !== 'GET' && req.method !== 'HEAD';
+  // Express matches routes case-insensitively and ignores a trailing slash, so normalise
+  // before comparing or /api/CONFIG/export/ would slip past.
+  const p = req.path.toLowerCase().replace(/\/+$/, '');
+  if ((write || p === '/config/export') && !requestUser(req).admin) {
+    return res.status(403).json({ error: 'forbidden: read-only user' });
+  }
+  next();
+});
+
 app.use(express.json({ limit: '4mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
@@ -253,6 +294,99 @@ function saveConfig(cfg) {
 
 function findGroup(cfg, groupId) {
   return cfg.groups.find(g => g.id === groupId);
+}
+
+// ─── Sharing ──────────────────────────────────────────────────────────────────
+// Groups, links and widget items may carry `share`:
+//   absent            → admins only
+//   { all: true }     → every signed-in user
+//   { users: [...] }  → those users (plus admins)
+// A link without its own `share` inherits its group's; a link's own `share` may
+// widen (or, with { users: [] }, narrow) what the group allows.
+
+const WIDGET_KINDS = ['notes', 'feeds', 'iframes', 'countdowns', 'calendars'];
+
+/**
+ * Validate a `share` value. Returns the clean object, or null for "no share".
+ * An empty users list is only kept when `keepEmpty` (links: "admins only" in an
+ * otherwise shared group); elsewhere it means the same as no share at all.
+ */
+function sanitizeShare(v, keepEmpty) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  if (v.all === true) return { all: true };
+  if (!Array.isArray(v.users)) return null;
+  const users = [...new Set(v.users
+    .filter(u => typeof u === 'string')
+    .map(u => u.trim().slice(0, 64))
+    .filter(Boolean))].slice(0, 200);
+  return (users.length || keepEmpty) ? { users } : null;
+}
+
+/** Copy body.share onto target if the body mentions it (null/invalid removes it). */
+function applyShare(target, body, keepEmpty) {
+  if (!body || !Object.prototype.hasOwnProperty.call(body, 'share')) return;
+  const share = sanitizeShare(body.share, keepEmpty);
+  if (share) target.share = share; else delete target.share;
+}
+
+/** Re-validate every share field of an imported config in place. */
+function sanitizeConfigShares(cfg) {
+  const fix = (obj, keepEmpty) => {
+    if (!obj || typeof obj !== 'object' || !('share' in obj)) return;
+    const share = sanitizeShare(obj.share, keepEmpty);
+    if (share) obj.share = share; else delete obj.share;
+  };
+  for (const g of cfg.groups || []) {
+    fix(g, false);
+    for (const l of (g && Array.isArray(g.links)) ? g.links : []) fix(l, true);
+  }
+  for (const kind of WIDGET_KINDS) for (const w of cfg[kind] || []) fix(w, false);
+}
+
+function shareAllows(share, user) {
+  if (!share || typeof share !== 'object') return false;
+  if (share.all === true) return true;
+  return !!user && Array.isArray(share.users) && share.users.includes(user);
+}
+
+function linkVisible(link, group, user) {
+  return shareAllows(link.share !== undefined ? link.share : group.share, user);
+}
+
+/**
+ * The slice of the config a viewer may see: shared groups/links/widgets only,
+ * no share lists (they name other users) and no credentials.
+ */
+function viewerConfig(cfg, user) {
+  const strip = ({ share, ...rest }) => rest;
+  const out = { ...cfg };
+  // The weather key stays on the server (/api/weather uses it); the frontend
+  // only needs showWeather to decide whether to render the card.
+  out.weather = { city: (cfg.weather || {}).city || '', units: (cfg.weather || {}).units || 'metric' };
+  out.groups = (cfg.groups || []).map(g => {
+    const links = (g.links || []).filter(l => linkVisible(l, g, user))
+      // pingUrl is only used server-side and may carry tokens (health-check URLs).
+      .map(l => { const { pingUrl, ...rest } = strip(l); return rest; });
+    if (!links.length && !shareAllows(g.share, user)) return null;
+    return { ...strip(g), links };
+  }).filter(Boolean);
+  for (const kind of WIDGET_KINDS) {
+    out[kind] = (cfg[kind] || []).filter(w => shareAllows(w.share, user)).map(strip);
+  }
+  // Drop ids of things the viewer can't see from the layout lists.
+  const visible = new Set(['clock', 'weather', ...out.groups.map(g => g.id),
+    ...WIDGET_KINDS.flatMap(k => out[k].map(w => w.id))]);
+  out.widgetOrder   = (cfg.widgetOrder || []).filter(id => visible.has(id));
+  out.widgetColumns = (cfg.widgetColumns || []).map(c => Array.isArray(c) ? c.filter(id => visible.has(id)) : []);
+  out.colSpan = Object.fromEntries(Object.entries(cfg.colSpan || {}).filter(([id]) => visible.has(id)));
+  return out;
+}
+
+/** Config as the requesting user may see it. */
+function configFor(req) {
+  const cfg = loadConfig();
+  const u = requestUser(req);
+  return u.admin ? cfg : viewerConfig(cfg, u.name);
 }
 
 // ─── Service status ───────────────────────────────────────────────────────────
@@ -354,8 +488,12 @@ app.get('/health', (req, res) => res.json({ ok: true }));
 
 app.get('/api/status', (req, res) => {
   // { linkId: { status: 'up'|'down'|null, activeUrl } }
+  // Viewers only get the links they can see.
+  const allowed = requestUser(req).admin ? null
+    : new Set(configFor(req).groups.flatMap(g => g.links.map(l => l.id)));
   const out = {};
   for (const [id, activeUrl] of activeUrlCache) {
+    if (allowed && !allowed.has(id)) continue;
     out[id] = { status: statusCache.get(id) ?? null, activeUrl };
   }
   res.json(out);
@@ -365,7 +503,17 @@ app.get('/api/auth', (req, res) => {
   const viaProxy = proxyUser(req);
   // `enabled` drives the Sign-out menu item, which only makes sense for password sessions;
   // proxy users sign out at their SSO portal.
-  res.json({ enabled: PASSWORD_AUTH && !viaProxy, proxy: !!viaProxy, user: viaProxy || null });
+  const { admin } = requestUser(req);
+  res.json({
+    enabled: PASSWORD_AUTH && !viaProxy,
+    proxy: !!viaProxy,
+    user: viaProxy || null,
+    role: admin ? 'admin' : 'viewer',
+    // Whether the "Visible to" controls are worth showing, and the known
+    // non-admin users for the share picker (admins see everything anyway).
+    sharing: admin && SHARING_ENABLED,
+    users: (admin && SHARING_ENABLED) ? [...AUTH_PROXY_USERS].filter(u => !AUTH_ADMINS.has(u)) : [],
+  });
 });
 
 // Env-derived feature flags. Kept out of /api/config because that is user-editable
@@ -377,7 +525,7 @@ app.get('/api/features', (req, res) => {
 // ─── Config ───────────────────────────────────────────────────────────────────
 
 app.get('/api/config', (req, res) => {
-  res.json(loadConfig());
+  res.json(configFor(req));
 });
 
 app.put('/api/config', (req, res) => {
@@ -464,6 +612,7 @@ app.post('/api/config/import', (req, res) => {
     widgetColumns: Array.isArray(body.widgetColumns) ? body.widgetColumns : current.widgetColumns,
     colSpan:     (body.colSpan && typeof body.colSpan === 'object' && !Array.isArray(body.colSpan)) ? body.colSpan : current.colSpan,
   };
+  sanitizeConfigShares(merged);
   saveConfig(merged);
   res.json({ ok: true });
 });
@@ -545,6 +694,7 @@ app.post('/api/groups', (req, res) => {
     collapsed: false,
     links: [],
   };
+  applyShare(group, req.body, false);
   cfg.groups.push(group);
   cfg.widgetOrder = [...(cfg.widgetOrder || []), group.id];
   saveConfig(cfg);
@@ -571,6 +721,7 @@ app.put('/api/groups/:id', (req, res) => {
   if (accent !== undefined)    group.accent    = String(accent);
   if (collapsed !== undefined) group.collapsed = Boolean(collapsed);
   if (icon !== undefined)      group.icon      = String(icon).trim().slice(0, 80).replace(/[^a-z0-9-]/g, '');
+  applyShare(group, req.body, false);
   saveConfig(cfg);
   res.json(group);
 });
@@ -614,6 +765,7 @@ app.post('/api/groups/:id/links', (req, res) => {
     tags:     Array.isArray(req.body.tags) ? req.body.tags.map(t => String(t).trim().slice(0, 30)).filter(Boolean).slice(0, 10) : [],
     openMode: ['tab','self','modal'].includes(req.body.openMode) ? req.body.openMode : 'tab',
   };
+  applyShare(link, req.body, true);
   group.links.push(link);
   saveConfig(cfg);
   res.status(201).json(link);
@@ -653,6 +805,7 @@ app.put('/api/groups/:gid/links/:lid', (req, res) => {
   if (req.body.hotkey     !== undefined) link.hotkey     = String(req.body.hotkey || '').trim().slice(0,1).toLowerCase().replace(/[^a-z0-9]/g,'');
   if (req.body.tags       !== undefined) link.tags       = Array.isArray(req.body.tags) ? req.body.tags.map(t => String(t).trim().slice(0, 30)).filter(Boolean).slice(0, 10) : [];
   if (req.body.openMode   !== undefined) link.openMode   = ['tab','self','modal'].includes(req.body.openMode) ? req.body.openMode : 'tab';
+  applyShare(link, req.body, true);
   saveConfig(cfg);
   res.json(link);
 });
@@ -782,9 +935,16 @@ app.get('/manifest.json', (req, res) => {
 
 // ─── RSS proxy ────────────────────────────────────────────────────────────────
 
+/** Viewers may only have the server fetch URLs of widgets shared with them. */
+function viewerMayFetch(req, kind, url) {
+  if (requestUser(req).admin) return true;
+  return configFor(req)[kind].some(w => w.url === url);
+}
+
 app.get('/api/rss', async (req, res) => {
   const url = String(req.query.url || '').trim();
   if (!url) return res.status(400).json({ error: 'url required' });
+  if (!viewerMayFetch(req, 'feeds', url)) return res.status(403).json({ error: 'forbidden' });
   const cached = rssCache.get(url);
   if (cached && Date.now() - cached.time < RSS_TTL) return res.json(cached);
   try {
@@ -831,6 +991,7 @@ function parseIcal(text) {
 app.get('/api/ical', async (req, res) => {
   const url = String(req.query.url || '').trim();
   if (!url) return res.status(400).json({ error: 'url required' });
+  if (!viewerMayFetch(req, 'calendars', url)) return res.status(403).json({ error: 'forbidden' });
   const cached = icalCache.get(url);
   if (cached && Date.now() - cached.time < ICAL_TTL) return res.json(cached);
   try {
@@ -856,6 +1017,7 @@ app.post('/api/countdowns', (req, res) => {
     accent:      String(req.body.accent      || '').trim().slice(0, 20),
   };
   cfg.countdowns = cfg.countdowns || [];
+  applyShare(cd, req.body, false);
   cfg.countdowns.push(cd);
   cfg.widgetOrder = [...(cfg.widgetOrder || []), cd.id];
   saveConfig(cfg);
@@ -871,6 +1033,7 @@ app.put('/api/countdowns/:id', (req, res) => {
   if (req.body.targetDate  !== undefined) cd.targetDate  = String(req.body.targetDate).trim().slice(0, 30);
   if (req.body.description !== undefined) cd.description = String(req.body.description).trim().slice(0, 200);
   if (req.body.accent !== undefined) cd.accent = String(req.body.accent).trim().slice(0, 20);
+  applyShare(cd, req.body, false);
   saveConfig(cfg);
   res.json(cd);
 });
@@ -900,6 +1063,7 @@ app.post('/api/calendars', (req, res) => {
     accent:   String(req.body.accent || '').trim().slice(0, 20),
   };
   cfg.calendars = cfg.calendars || [];
+  applyShare(cal, req.body, false);
   cfg.calendars.push(cal);
   cfg.widgetOrder = [...(cfg.widgetOrder || []), cal.id];
   saveConfig(cfg);
@@ -915,6 +1079,7 @@ app.put('/api/calendars/:id', (req, res) => {
   if (req.body.url      !== undefined) { icalCache.delete(cal.url); cal.url = String(req.body.url).trim().slice(0, 2000); }
   if (req.body.maxItems !== undefined) cal.maxItems = Math.min(20, Math.max(1, Number(req.body.maxItems) || 10));
   if (req.body.accent !== undefined) cal.accent = String(req.body.accent).trim().slice(0, 20);
+  applyShare(cal, req.body, false);
   saveConfig(cfg);
   res.json(cal);
 });
@@ -943,6 +1108,7 @@ app.post('/api/notes', (req, res) => {
     content: String(req.body.content || '').trim().slice(0, 10000),
   };
   cfg.notes = cfg.notes || [];
+  applyShare(note, req.body, false);
   cfg.notes.push(note);
   cfg.widgetOrder = [...(cfg.widgetOrder || []), note.id];
   saveConfig(cfg);
@@ -957,6 +1123,7 @@ app.put('/api/notes/:id', (req, res) => {
   if (req.body.title   !== undefined) note.title   = String(req.body.title).trim().slice(0, 80);
   if (req.body.content !== undefined) note.content = String(req.body.content).trim().slice(0, 10000);
   if (req.body.accent !== undefined) note.accent = String(req.body.accent).trim().slice(0, 20);
+  applyShare(note, req.body, false);
   saveConfig(cfg);
   res.json(note);
 });
@@ -986,6 +1153,7 @@ app.post('/api/feeds', (req, res) => {
   };
   if (!feed.url) return res.status(400).json({ error: 'url required' });
   cfg.feeds = cfg.feeds || [];
+  applyShare(feed, req.body, false);
   cfg.feeds.push(feed);
   cfg.widgetOrder = [...(cfg.widgetOrder || []), feed.id];
   saveConfig(cfg);
@@ -1004,6 +1172,7 @@ app.put('/api/feeds/:id', (req, res) => {
   }
   if (req.body.maxItems !== undefined) feed.maxItems = Math.min(20, Math.max(1, Number(req.body.maxItems) || 5));
   if (req.body.accent !== undefined) feed.accent = String(req.body.accent).trim().slice(0, 20);
+  applyShare(feed, req.body, false);
   saveConfig(cfg);
   res.json(feed);
 });
@@ -1034,6 +1203,7 @@ app.post('/api/iframes', (req, res) => {
   };
   if (!iframe.url) return res.status(400).json({ error: 'url required' });
   cfg.iframes = cfg.iframes || [];
+  applyShare(iframe, req.body, false);
   cfg.iframes.push(iframe);
   cfg.widgetOrder = [...(cfg.widgetOrder || []), iframe.id];
   saveConfig(cfg);
@@ -1049,6 +1219,7 @@ app.put('/api/iframes/:id', (req, res) => {
   if (req.body.url    !== undefined) iframe.url    = String(req.body.url).trim().slice(0, 2000);
   if (req.body.height !== undefined) iframe.height = Math.min(2000, Math.max(100, Number(req.body.height) || 300));
   if (req.body.accent !== undefined) iframe.accent = String(req.body.accent).trim().slice(0, 20);
+  applyShare(iframe, req.body, false);
   saveConfig(cfg);
   res.json(iframe);
 });

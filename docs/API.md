@@ -2,6 +2,22 @@
 
 All endpoints require authentication when `AUTH_USER`/`AUTH_PASS` or proxy auth (`AUTH_PROXY_HEADER` + `AUTH_TRUSTED_PROXIES`) are set.
 
+## Roles
+
+When `AUTH_ADMINS` is set, proxy users not listed in it are read-only **viewers**:
+
+- Every `PUT`, `POST` and `DELETE` endpoint, and `GET /api/config/export`, returns
+  `403` for viewers.
+- `GET /api/config` returns only the groups, links and widgets shared with the viewer,
+  without `share` fields, link `pingUrl`s or `weather.apiKey`.
+- `GET /api/status` only lists the viewer's visible links.
+- `GET /api/rss` and `GET /api/ical` only fetch URLs of feeds/calendars shared with the
+  viewer (`403` otherwise).
+
+`GET /api/auth` returns `{ enabled, proxy, user, role, sharing, users }`: `role` is
+`admin` or `viewer`, `sharing` is true for admins when viewers can exist, and `users` lists
+the non-admin users from `AUTH_PROXY_USERS` (for the share picker; empty for viewers).
+
 | Method | Path                              | Description                          |
 |--------|-----------------------------------|--------------------------------------|
 | GET    | `/api/config`                     | Load full config                     |
@@ -43,6 +59,23 @@ All endpoints require authentication when `AUTH_USER`/`AUTH_PASS` or proxy auth 
 | PUT    | `/api/widgetOrder`                | Update widget order                  |
 | PUT    | `/api/widgetColumns`              | Update the grid column layout        |
 | GET    | `/health`                         | Health check (always public)         |
+
+## Sharing (`share` field)
+
+Groups, links and widget items (notes, feeds, iframes, countdowns, calendars) accept an
+optional `share` field on create/update and in imported configs:
+
+| Value                     | Visible to                       |
+|---------------------------|----------------------------------|
+| _(absent)_ or `null`      | Admins only                      |
+| `{ "all": true }`         | Every signed-in user             |
+| `{ "users": ["alice"] }`  | Those users (admins always see everything) |
+
+A link without its own `share` inherits its group's. A link's own `share` overrides the
+group's, and a group with no visible share is still shown to a user (containing only those
+links) when one of its links is shared with them. On links, `{ "users": [] }` means
+"admins only" even inside a shared group. Sending `"share": null` removes the field;
+omitting it leaves it unchanged. Anything else is dropped.
 
 ## Link failover URLs
 

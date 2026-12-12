@@ -26,6 +26,7 @@ A self-hosted homelab dashboard. Organize links into groups, monitor service upt
 - **Config export/import** - full JSON backup and restore
 - **Optional auth** - session-cookie login (7-day sessions) enabled by setting `AUTH_USER`/`AUTH_PASS`
 - **Optional SSO** - trust the user header from an auth proxy (Authelia, Authentik, oauth2-proxy) - see below
+- **Multiple users** - admins edit, everyone else gets a read-only view of the groups, links and widgets shared with them
 
 ## Quick Start
 
@@ -68,6 +69,7 @@ volumes:
 | `AUTH_PROXY_HEADER`    | _(unset)_    | Header an SSO proxy sets to the signed-in user, e.g. `Remote-User` - see below |
 | `AUTH_TRUSTED_PROXIES` | _(unset)_    | Comma-separated IPs/CIDRs the proxy connects from; the header is ignored from anywhere else |
 | `AUTH_PROXY_USERS`     | _(unset)_    | Optional comma-separated allow-list of proxy users; blank = any user the proxy names |
+| `AUTH_ADMINS`          | _(unset)_    | Comma-separated proxy users who can edit; everyone else is read-only. Blank = every signed-in user is an admin |
 | `SPLIT_LINKS`  | `false`              | Enable per-link **Mobile URL** - see below       |
 
 ## SSO via an auth proxy
@@ -90,6 +92,34 @@ asking for its own password:
 - With proxy auth alone (no `AUTH_USER`/`AUTH_PASS`), requests without a trusted header get
   401 and are not offered a login form.
 - Proxy users don't see *Sign out*; they sign out at the SSO portal.
+
+## Multiple users & sharing
+
+With proxy auth you can let several people use one dashboard. List the users who may
+edit in `AUTH_ADMINS`; everyone else the proxy lets in is a **viewer**:
+
+```yaml
+    environment:
+      - AUTH_PROXY_HEADER=Remote-User
+      - AUTH_TRUSTED_PROXIES=172.18.0.1/32
+      - AUTH_PROXY_USERS=alice,bob,carol
+      - AUTH_ADMINS=alice
+```
+
+- Admins see and edit everything. The password-login user (`AUTH_USER`) is always an admin.
+- Viewers get a read-only dashboard: no edit mode, no settings, no import/export. Their
+  theme, view mode and collapsed groups are remembered in their own browser.
+- Nothing is shared by default. In edit mode, the group, link and widget editors have a
+  **Visible to** control: *Only admins*, *Everyone*, or *Specific users* (the users from
+  `AUTH_PROXY_USERS` who aren't admins, or any name you type).
+- A link set to *Same as group* follows its group. A link shared on its own also shows its
+  group to those users, containing just the links they can see.
+- Shared items show a small people icon in edit mode (a lock means "only admins" inside a
+  shared group).
+- Clock and weather are dashboard-wide and show for everyone; the weather API key is never
+  sent to viewers.
+
+Leaving `AUTH_ADMINS` unset keeps the old behaviour: every signed-in user can edit.
 
 ## Split Links (desktop / mobile)
 
