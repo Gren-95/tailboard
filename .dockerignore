@@ -2,3 +2,4 @@ node_modules
 .git
 *.md
 src/public/style.css
+docs

@@ -4,6 +4,11 @@ A self-hosted homelab dashboard. Organize links into groups, monitor service upt
 
 [![Docker Hub](https://img.shields.io/docker/pulls/fossfrog/tailboard?logo=docker&label=Docker+Hub)](https://hub.docker.com/r/fossfrog/tailboard)
 
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/dashboard-light.png">
+  <img src="docs/screenshots/dashboard-dark.png" width="1280" alt="Tailboard dashboard with a pinned bar for Jellyfin, Immich, Home Assistant and Gitea, a clock, four colour-coded link groups (Media, Home, Dev tools, Files and docs) with app icons, descriptions, tags and green or red status dots, a Summer holiday countdown, a Household calendar and a Homelab Weekly RSS feed">
+</picture>
+
 ## Features
 
 - **Link groups** - organize services into collapsible, color-accented groups with drag-to-reorder
@@ -14,6 +19,7 @@ A self-hosted homelab dashboard. Organize links into groups, monitor service upt
 - **Keyboard navigation** - Tab through link rows, Enter to open; `Ctrl+K` / `/` for search; `Esc` to close
 - **Zoom** - `Ctrl+`/`Ctrl-`/`Ctrl+0` or the hamburger menu controls to scale the entire dashboard
 - **Widgets** - notes (Markdown), RSS feeds, iframes, countdown timers, and iCal calendars alongside link groups; all draggable
+- **Widget drawer** - cards in the first column move to a side panel opened from the logo button, shown over the dashboard or docked beside it (Settings)
 - **Countdown widget** - live days/hours/minutes/seconds timer to any target date
 - **Calendar widget** - fetches any iCal/ICS URL and shows upcoming events (15-minute server-side cache)
 - **Clock & weather** - optional clock with OpenWeatherMap integration
@@ -26,6 +32,7 @@ A self-hosted homelab dashboard. Organize links into groups, monitor service upt
 - **Config export/import** - full JSON backup and restore
 - **Optional auth** - session-cookie login (7-day sessions) enabled by setting `AUTH_USER`/`AUTH_PASS`
 - **Optional SSO** - trust the user header from an auth proxy (Authelia, Authentik, oauth2-proxy) - see below
+- **LDAP and OpenID Connect** - sign in against LLDAP or another directory, or with a **Sign in with ...** button for your identity provider
 - **Multiple users** - admins edit, everyone else gets a read-only view of the groups, links and widgets shared with them
 
 ## Quick Start
@@ -64,32 +71,44 @@ volumes:
 | `PORT`         | `3000`               | HTTP port to listen on                           |
 | `DATA_FILE`    | `/data/config.json`  | Path to the persisted config file                |
 | `ICONS_DIR`    | `/data/icons`        | Directory for cached dashboard icons             |
-| `AUTH_USER`    | _(unset)_            | Login username - auth disabled when blank        |
-| `AUTH_PASS`    | _(unset)_            | Login password - auth disabled when blank        |
+| `FAVICON_FILE` | `favicon` next to `DATA_FILE` | Where an uploaded favicon is kept (its MIME type goes in the same path plus `.mime`) |
+| `AUTH_USER`    | _(unset)_            | Username for the built-in password login; that login is off unless both are set |
+| `AUTH_PASS`    | _(unset)_            | Its password |
 | `AUTH_PROXY_HEADER`    | _(unset)_    | Header an SSO proxy sets to the signed-in user, e.g. `Remote-User` - see below |
 | `AUTH_GROUPS_HEADER`   | _(unset)_    | Header the proxy sets to the user's groups, e.g. `Remote-Groups` (comma-separated) |
 | `AUTH_PROXY_LOGOUT_URL` | _(unset)_   | The SSO portal's logout page, e.g. `https://auth.example.com/logout`: gives proxy users a *Sign out* item |
 | `AUTH_TRUSTED_PROXIES` | _(unset)_    | Comma-separated IPs/CIDRs the proxy connects from; its headers are ignored from anywhere else |
-| `AUTH_PROXY_USERS`     | _(unset)_    | Who may sign in, by name (any method). Blank, with `AUTH_GROUPS` blank too = anyone who signs in |
-| `AUTH_GROUPS`          | _(unset)_    | Who may sign in, by group (any method) |
+| `AUTH_PROXY_USERS`     | _(unset)_    | Who may sign in, by name (proxy, LDAP or OIDC; `AUTH_USER` always gets in). Blank, with `AUTH_GROUPS` blank too = anyone who signs in |
+| `AUTH_GROUPS`          | _(unset)_    | Who may sign in, by group (proxy, LDAP or OIDC) |
 | `AUTH_ADMINS`          | _(unset)_    | Who can edit, by name; everyone else is read-only. Blank, with `AUTH_ADMIN_GROUPS` blank too = everyone signed in |
 | `AUTH_ADMIN_GROUPS`    | _(unset)_    | Who can edit, by group |
-| `LDAP_URL`             | _(unset)_    | LDAP server for the login form, e.g. `ldap://lldap:3890` or `ldaps://...` - see below |
+| `LDAP_URL`             | _(unset)_    | LDAP server for the login form, e.g. `ldap://lldap:3890` or `ldaps://...`. Needs `LDAP_BASE_DN` and `LDAP_BIND_DN` too - see below |
 | `LDAP_BASE_DN`         | _(unset)_    | Where to look for people, e.g. `dc=example,dc=com` |
 | `LDAP_BIND_DN`         | _(unset)_    | A read-only service account that finds people, e.g. `uid=tailboard,ou=people,dc=example,dc=com` |
 | `LDAP_BIND_PASSWORD`   | _(unset)_    | Its password |
 | `LDAP_USER_FILTER`     | `(&(objectClass=person)(uid={username}))` | How to find someone; `{username}` is filled in, escaped |
 | `LDAP_USERNAME_ATTRIBUTE` | `uid`     | The attribute that is their name in Tailboard |
 | `LDAP_GROUP_ATTRIBUTE` | `memberOf`   | The attribute listing their groups (each group's first DN part is its name) |
-| `OIDC_ISSUER`          | _(unset)_    | OpenID Connect provider, e.g. `https://auth.example.com` - see below |
+| `OIDC_ISSUER`          | _(unset)_    | OpenID Connect provider, e.g. `https://auth.example.com`. Needs `OIDC_CLIENT_ID` and `OIDC_REDIRECT_URL` too - see below |
 | `OIDC_CLIENT_ID`       | _(unset)_    | The client registered there |
 | `OIDC_CLIENT_SECRET`   | _(unset)_    | Its secret (blank for a public client) |
 | `OIDC_REDIRECT_URL`    | _(unset)_    | `https://<tailboard>/login/oidc/callback`, registered with the provider |
 | `OIDC_SCOPES`          | `openid profile email groups` | Scopes asked for |
-| `OIDC_USERNAME_CLAIM`  | `preferred_username` | Claim that is the user's name |
+| `OIDC_USERNAME_CLAIM`  | `preferred_username` | Claim that is the user's name (falls back to `email`, then `sub`) |
 | `OIDC_GROUPS_CLAIM`    | `groups`     | Claim that lists their groups (read from userinfo when the ID token leaves it out) |
 | `OIDC_NAME`            | `single sign-on` | Shown on the button: "Sign in with ..." |
 | `SPLIT_LINKS`  | `false`              | Enable per-link **Mobile URL** - see below       |
+
+## Password login
+
+Set `AUTH_USER` and `AUTH_PASS` and Tailboard asks for them on a login page.
+
+- A session lasts 7 days. Sessions live in memory, so restarting the container signs
+  everyone out.
+- Five wrong tries in 15 minutes from one address make it wait. Behind a reverse proxy
+  every request comes from the proxy's address, so that limit is shared by everyone.
+- This user is always an admin, whatever `AUTH_ADMINS` says. It keeps working next to
+  every other sign-in method below, as the owner's fallback.
 
 ## SSO via an auth proxy
 
@@ -132,7 +151,8 @@ to a group in your directory (LLDAP, Active Directory, Keycloak...) is all it ta
 
 Without a proxy, the login form can check names and passwords against an LDAP directory.
 Tailboard finds the person with a read-only service account, then signs in as them with
-the password typed, so it never stores passwords. Their groups come from `memberOf`.
+the password typed, so it never stores passwords. Their groups come from `memberOf`
+(`LDAP_GROUP_ATTRIBUTE`).
 
 ```yaml
     environment:
@@ -170,7 +190,11 @@ Keycloak, Pocket ID, Kanidm...): the login page gets a **Sign in with ...** butt
   signature, issuer, audience and expiry are checked by `openid-client`. After that the
   session is Tailboard's own.
 - Register the client with `client_secret_basic` and the redirect URL above, and the
-  `groups` scope.
+  `groups` scope. Leave `OIDC_CLIENT_SECRET` blank for a public client.
+- The provider is only contacted when someone presses the button, so Tailboard starts
+  even while it is down.
+
+<img src="docs/screenshots/sign-in.png" width="400" alt="Tailboard sign-in page: a dark card with a Sign in with Authelia button, the word or, and a username and password form with a Sign in button">
 
 Setting `LDAP_URL` or `OIDC_ISSUER` without `AUTH_GROUPS` or `AUTH_PROXY_USERS` lets in
 everyone the directory or provider knows; the server log warns about it.
@@ -205,6 +229,8 @@ Several people can use one dashboard. List who may edit in `AUTH_ADMINS` or
 Leaving `AUTH_ADMINS` and `AUTH_ADMIN_GROUPS` unset keeps the old behaviour: every
 signed-in user can edit.
 
+<img src="docs/screenshots/edit-share-picker.png" width="1280" alt="Edit mode with the Edit group dialog open for the Media group. Under Visible to, Specific people or groups is selected, with checkboxes for the users bob, carol and dave and for the groups family (ticked) and kids, plus fields for other users and groups">
+
 ## Split Links (desktop / mobile)
 
 Set `SPLIT_LINKS=true` to give every link an optional second address used on small
@@ -228,6 +254,10 @@ including unset, leaves the feature off.
 The mobile address is stored whether or not the flag is enabled, so turning
 `SPLIT_LINKS` off and back on never discards what you entered.
 
+On a phone the dashboard drops to one column and shows each link by name and status:
+
+<img src="docs/screenshots/dashboard-mobile.png" width="300" alt="Tailboard on a phone: the pinned links in two rows, a clock card, then the Media group as a single column of links (Jellyfin, Immich, Jellyseerr, Sonarr, Radarr, Prowlarr, qBittorrent) with icons, hotkey hints and status dots">
+
 ## Keyboard Shortcuts
 
 | Key                  | Action                          |
@@ -239,7 +269,9 @@ The mobile address is stored whether or not the flag is enabled, so turning
 | `Ctrl+-` / `⌘-`      | Zoom out                        |
 | `Ctrl+0` / `⌘0`      | Reset zoom                      |
 | `Enter`              | Open focused link               |
-| Any hotkey letter    | Open assigned link              |
+| `Ctrl`/`⌘` + `Enter` or click | Open the link in a new tab |
+| `↑` / `↓`            | Move through search results     |
+| Any hotkey letter    | Open assigned link (not in edit mode) |
 
 ## Data Persistence
 
@@ -248,9 +280,13 @@ Everything is stored in the `/data` volume:
 | Path                 | Contents                        |
 |----------------------|---------------------------------|
 | `/data/config.json`  | Full dashboard configuration    |
+| `/data/users.json`   | People who have signed in and their groups (for the share picker) |
 | `/data/icons/`       | Cached SVG icons                |
 | `/data/favicon`      | Custom favicon (binary)         |
 | `/data/favicon.mime` | MIME type of the custom favicon |
+
+`users.json` and the favicon sit next to `DATA_FILE`, so they follow it when you move it.
+Sign-in sessions are not stored: they live in memory.
 
 ## API
 
@@ -262,7 +298,9 @@ See [docs/API.md](docs/API.md) for the full HTTP endpoint reference.
 ```bash
 npm install
 npm run build:css   # compile Tailwind CSS
-npm start           # start the server on port 3000
+cp node_modules/bootstrap-icons/bootstrap-icons.svg src/public/   # icon sprite the UI uses
+DATA_FILE=.localdata/config.json ICONS_DIR=.localdata/icons npm start   # port 3000
+npm test            # run the tests
 ```
 
-Node.js 18+ is required (uses native `fetch` and `node:http`/`node:https`).
+Node.js 22+ is required (the LDAP client needs it; the Docker image uses `node:22-alpine`).

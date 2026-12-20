@@ -1,6 +1,6 @@
 services:
   tailboard:
-    build: .
+    build: .                       # or: image: fossfrog/tailboard:latest
     container_name: tailboard
     restart: unless-stopped
     ports:
@@ -9,9 +9,9 @@ services:
       - tailboard-data:/data
     environment:
       - NODE_ENV=production
-      - AUTH_USER=admin
-      - AUTH_PASS=123
-      # - SPLIT_LINKS=true   # optional — adds a per-link Mobile URL field
+      - AUTH_USER=admin            # optional: omit both to turn the login off
+      - AUTH_PASS=changeme
+      # - SPLIT_LINKS=true         # optional: adds a per-link Mobile URL field
 
 volumes:
   tailboard-data:

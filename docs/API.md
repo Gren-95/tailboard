@@ -1,6 +1,30 @@
 # API
 
 All endpoints require authentication when any sign-in method is set up: `AUTH_USER`/`AUTH_PASS`, proxy auth (`AUTH_PROXY_HEADER` + `AUTH_TRUSTED_PROXIES`), LDAP (`LDAP_URL`) or OpenID Connect (`OIDC_ISSUER`).
+Only `/health` and the sign-in routes below are public. Without a session (or a trusted
+proxy header), `/api/*` answers `401 {"error":"unauthorized"}` and pages redirect to `/login`.
+
+Request bodies are JSON (`Content-Type: application/json`, up to 4 MB), except the favicon
+upload. Errors come back as `{ "error": "..." }`.
+
+## Signing in
+
+These are browser routes, not JSON:
+
+| Method | Path                    | Description |
+|--------|-------------------------|-------------|
+| GET    | `/login`                | Login page. Redirects to `/` when already signed in or when auth is off; `401` text when only proxy auth is set up |
+| POST   | `/login`                | Form fields `username`, `password` (`application/x-www-form-urlencoded`). Checks `AUTH_USER`/`AUTH_PASS`, then LDAP. Sets the `tbsession` cookie and redirects to `/`; `401` page on a wrong login, `429` after five failures in 15 minutes, `502` when the directory does not answer |
+| GET    | `/login/oidc`           | Starts an OpenID Connect sign in (redirect to the provider) |
+| GET    | `/login/oidc/callback`  | Where the provider sends the browser back; starts the session |
+| GET    | `/logout`               | Ends the session and redirects to `/login` |
+
+Scripts can sign in with the form and keep the cookie:
+
+```bash
+curl -c cookies.txt -d 'username=admin' -d 'password=changeme' http://localhost:3000/login
+curl -b cookies.txt http://localhost:3000/api/config
+```
 
 ## Roles
 
@@ -21,8 +45,12 @@ logout page from `AUTH_PROXY_LOGOUT_URL`, or null), `role` is `admin` or `viewer
 true for admins when viewers can exist, and `users` / `shareGroups` list the non-admin
 people and the groups known so far (for the share picker; empty for viewers).
 
+## Endpoints
+
 | Method | Path                              | Description                          |
 |--------|-----------------------------------|--------------------------------------|
+| GET    | `/api/auth`                       | Who is signed in and their role (see above) |
+| GET    | `/api/features`                   | Flags set by environment variables: `{ "splitLinks": bool }` |
 | GET    | `/api/config`                     | Load full config                     |
 | PUT    | `/api/config`                     | Update global settings               |
 | GET    | `/api/config/export`              | Download config as JSON              |
@@ -32,8 +60,8 @@ people and the groups known so far (for the share picker; empty for viewers).
 | GET    | `/api/rss?url=<url>`              | Proxied and parsed RSS/Atom feed     |
 | GET    | `/api/ical?url=<url>`            | Proxied and parsed iCal feed         |
 | GET    | `/api/icon/:slug`                 | Dashboard icon (cached SVG)          |
-| GET    | `/api/favicon`                    | Current favicon (uploaded, or bundled default) |
-| POST   | `/api/favicon`                    | Upload custom favicon                |
+| GET    | `/api/favicon`, `/favicon.ico`    | Current favicon (uploaded, or bundled default) |
+| POST   | `/api/favicon`                    | Upload custom favicon: the raw image as the body, `Content-Type: image/*`, up to 2 MB |
 | DELETE | `/api/favicon`                    | Remove custom favicon                |
 | POST   | `/api/groups`                     | Create a link group                  |
 | PUT    | `/api/groups/:id`                 | Update a link group                  |
@@ -61,7 +89,60 @@ people and the groups known so far (for the share picker; empty for viewers).
 | DELETE | `/api/calendars/:id`              | Delete a calendar widget             |
 | PUT    | `/api/widgetOrder`                | Update widget order                  |
 | PUT    | `/api/widgetColumns`              | Update the grid column layout        |
-| GET    | `/health`                         | Health check (always public)         |
+| GET    | `/manifest.json`                  | PWA manifest built from the title, palette and theme |
+| GET    | `/health`                         | Health check, `{ "ok": true }` (always public) |
+
+Routes with an id answer `404` when it does not exist.
+
+## Request bodies
+
+Fields not listed are ignored. On `PUT`, only the fields you send change (`weather` and
+`background` in `PUT /api/config` are replaced whole). Text is trimmed and cut to the
+length shown.
+
+| Endpoint | Fields |
+|----------|--------|
+| `PUT /api/config` | `title` (100), `basePalette`, `darkMode`, `pingInterval` (seconds, `0` stops pinging), `viewMode` (`grid`/`list`), `showClock`, `showWeather`, `showFilters`, `clockAccent`, `weatherAccent`, `sharpCorners`, `gap` (0-64 px), `showCardTags`, `sidebarMode` (`overlay`/`docked`), `customCss`, `weather` (`{ apiKey, city, units: "metric"/"imperial" }`), `background` (`{ type: "none"/"gradient"/"image", value }`), `widgetOrder`, `colSpan`, `hiddenNotes`, `hiddenGroups`. Returns the whole config |
+| `POST /api/config/import` | A config as exported. `groups` (array) is required, else `400`; other top-level fields replace the current ones when present, checked as in `PUT /api/config` |
+| `POST`/`PUT /api/groups[/:id]` | `name` (80, required on create), `accent` (palette name), `icon` (dashboard-icons slug), `collapsed` (PUT only), `share` |
+| `PUT /api/groups/reorder` | `{ "order": [groupId, ...] }`. Groups left out of the list keep their place after the listed ones; nothing is removed |
+| `POST`/`PUT /api/groups/:gid/links[/:lid]` | `name` (80) and `url` required on create; `altUrls` (up to 5), `mobileUrl`, `icon` (slug), `iconBg`, `customIcon` (image data URL, 2 MB), `description` (200), `ping` (default `true`), `pingUrl`, `pinned`, `hotkey` (one letter or digit), `tags` (up to 10), `openMode` (`tab`/`self`/`modal`), `share` |
+| `PUT /api/groups/:gid/links/reorder` | `{ "order": [linkId, ...] }`. Links left out of the list keep their place after the listed ones; nothing is removed |
+| `POST /api/links/move` | `linkId`, `sourceGroupId`, `targetGroupId` required; `targetLinkId` and `position` (`before`/`after`) to place it, else it goes last |
+| `POST`/`PUT /api/notes[/:id]` | `title` (80), `content` (Markdown, 10000), `accent`, `share` |
+| `POST`/`PUT /api/feeds[/:id]` | `title`, `url` (required on create), `maxItems` (1-20, default 5), `accent`, `share` |
+| `POST`/`PUT /api/iframes[/:id]` | `title`, `url` (required on create), `height` (100-2000 px, default 300), `accent`, `share` |
+| `POST`/`PUT /api/countdowns[/:id]` | `title`, `targetDate` (required on create, e.g. `2027-06-21T09:00`), `description` (200), `accent`, `share` |
+| `POST`/`PUT /api/calendars[/:id]` | `title`, `url` (required on create), `maxItems` (1-20, default 10), `accent`, `share` |
+| `PUT /api/widgetOrder` | `order` (array of ids), `colSpan` (object, merged into the current one) |
+| `PUT /api/widgetColumns` | `{ "columns": [[id, ...], ...] }`. The first column is the widget drawer; `clock` and `weather` are ids too |
+
+Creating returns `201` with the new item, including its `id`. Updating returns the item;
+deleting returns `{ "ok": true }`.
+
+```bash
+# a group shared with the "family" group, then a link in it
+GROUP=$(curl -s -b cookies.txt -H 'Content-Type: application/json' \
+  -d '{"name":"Media","accent":"violet","icon":"jellyfin","share":{"users":[],"groups":["family"]}}' \
+  http://localhost:3000/api/groups | sed 's/.*"id":"\([^"]*\)".*/\1/')
+curl -s -b cookies.txt -H 'Content-Type: application/json' \
+  -d '{"name":"Jellyfin","url":"https://jellyfin.example.com","icon":"jellyfin","pinned":true,"hotkey":"j"}' \
+  http://localhost:3000/api/groups/$GROUP/links
+```
+
+## Responses
+
+- `GET /api/status`: `{ "<linkId>": { "status": "up" | "down" | null, "activeUrl": "..." } }`.
+  `null` means the link has pinging turned off. Statuses are kept in memory and refreshed
+  every `pingInterval` seconds.
+- `GET /api/weather`: `{ temp, feels, tempMin, tempMax, humidity, pressure, wind, clouds,
+  sunrise, sunset, description, icon, city, units }`; `204` when no API key or city is set,
+  `502` when OpenWeatherMap fails. Cached for 10 minutes.
+- `GET /api/rss`: `{ items: [{ title, link, date }], time }`, at most 10 items.
+- `GET /api/ical`: `{ events: [{ summary, date, description, location }], time }`, sorted by date.
+- RSS and iCal results are cached for 15 minutes per URL; `502` when the URL cannot be fetched.
+- `GET /api/icon/:slug`: the SVG from [dashboard-icons](https://github.com/homarr-labs/dashboard-icons),
+  downloaded once and then served from `ICONS_DIR`; `404` when it does not exist.
 
 ## Sharing (`share` field)
 
