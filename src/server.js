@@ -654,12 +654,7 @@ app.put('/api/config', (req, res) => {
     };
     weatherCache = null; // invalidate on config change
   }
-  if (background !== undefined && background !== null && typeof background === 'object') {
-    cfg.background = {
-      type:  ['none','gradient','image'].includes(background.type) ? background.type : 'none',
-      value: String(background.value || '').trim().slice(0, 500),
-    };
-  }
+  if (background !== undefined && background !== null && typeof background === 'object') cfg.background = cleanBackground(background);
   if (Array.isArray(widgetOrder)) cfg.widgetOrder = widgetOrder;
   if (colSpan && typeof colSpan === 'object' && !Array.isArray(colSpan)) cfg.colSpan = colSpan;
   if (Array.isArray(hiddenNotes)) cfg.hiddenNotes = hiddenNotes.filter(id => typeof id === 'string');
@@ -674,6 +669,23 @@ app.get('/api/config/export', (req, res) => {
   res.setHeader('Content-Type', 'application/json');
   res.send(JSON.stringify(cfg, null, 2));
 });
+
+/** A background setting as saved: a known type and a bounded value. */
+function cleanBackground(b) {
+  return {
+    type:  ['none','gradient','image'].includes(b.type) ? b.type : 'none',
+    value: String(b.value || '').trim().slice(0, 500),
+  };
+}
+
+/** Items in the order given, then any the order left out, in their old order: a stale or
+ *  partial list from the browser never deletes anything. */
+function reordered(items, order) {
+  const map = new Map(items.map(i => [i.id, i]));
+  const first = [...new Set(order)].filter(id => map.has(id)).map(id => map.get(id));
+  const placed = new Set(first.map(i => i.id));
+  return [...first, ...items.filter(i => !placed.has(i.id))];
+}
 
 app.post('/api/config/import', (req, res) => {
   const body = req.body;
@@ -696,7 +708,11 @@ app.post('/api/config/import', (req, res) => {
       city:   String(body.weather.city   || '').trim().slice(0, 100),
       units:  ['metric', 'imperial'].includes(body.weather.units) ? body.weather.units : 'metric',
     } : current.weather,
-    background: (body.background && typeof body.background === 'object') ? body.background : current.background,
+    background: (body.background && typeof body.background === 'object') ? cleanBackground(body.background) : current.background,
+    clockAccent:   typeof body.clockAccent   === 'string' ? body.clockAccent.trim().slice(0, 20)   : current.clockAccent,
+    weatherAccent: typeof body.weatherAccent === 'string' ? body.weatherAccent.trim().slice(0, 20) : current.weatherAccent,
+    hiddenNotes:  Array.isArray(body.hiddenNotes)  ? body.hiddenNotes.filter(id => typeof id === 'string')  : current.hiddenNotes,
+    hiddenGroups: Array.isArray(body.hiddenGroups) ? body.hiddenGroups.filter(id => typeof id === 'string') : current.hiddenGroups,
     sharpCorners: typeof body.sharpCorners === 'boolean' ? body.sharpCorners : current.sharpCorners,
     gap:          typeof body.gap          === 'number'  ? Math.min(64, Math.max(0, Math.round(body.gap))) : current.gap,
     showCardTags: typeof body.showCardTags === 'boolean' ? body.showCardTags : current.showCardTags,
@@ -806,8 +822,7 @@ app.put('/api/groups/reorder', (req, res) => {
   const cfg = loadConfig();
   const { order } = req.body;
   if (!Array.isArray(order)) return res.status(400).json({ error: 'order must be array' });
-  const map = new Map(cfg.groups.map(g => [g.id, g]));
-  cfg.groups = order.filter(id => map.has(id)).map(id => map.get(id));
+  cfg.groups = reordered(cfg.groups, order);
   saveConfig(cfg);
   res.json(cfg.groups);
 });
@@ -878,8 +893,7 @@ app.put('/api/groups/:gid/links/reorder', (req, res) => {
   if (!group) return res.status(404).json({ error: 'group not found' });
   const { order } = req.body;
   if (!Array.isArray(order)) return res.status(400).json({ error: 'order must be array' });
-  const map = new Map(group.links.map(l => [l.id, l]));
-  group.links = order.filter(id => map.has(id)).map(id => map.get(id));
+  group.links = reordered(group.links, order);
   saveConfig(cfg);
   res.json(group.links);
 });

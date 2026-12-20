@@ -54,3 +54,23 @@ test('a group shared with a group shows to its members only', async () => {
   assert.ok(auth.users.includes('kim') && auth.shareGroups.includes('family'), 'people and groups seen are offered in the share picker');
   assert.ok(made.id || made.groups, 'created');
 });
+
+test('reordering never deletes, and an import keeps what an export holds', async () => {
+  const admin = (method, body) => as('owner', 'dash,dash_admin', method, body);
+  const a = await (await admin('POST', { name: 'A' })('/api/groups')).json();
+  const b = await (await admin('POST', { name: 'B' })('/api/groups')).json();
+  const ids = (await (await admin()('/api/config')).json()).groups.map(g => g.id);
+  const after = await (await admin('PUT', { order: [b.id] })('/api/groups/reorder')).json();
+  assert.strictEqual(after[0].id, b.id, 'the listed group comes first');
+  assert.deepStrictEqual(new Set(after.map(g => g.id)), new Set(ids), 'no group was removed');
+  const exported = await (await admin()('/api/config/export')).json();
+  exported.clockAccent = 'violet';
+  exported.hiddenGroups = [a.id];
+  exported.background = { type: 'image', value: 'x'.repeat(900), extra: 'dropped' };
+  assert.strictEqual((await admin('POST', exported)('/api/config/import')).status, 200);
+  const cfg = await (await admin()('/api/config')).json();
+  assert.strictEqual(cfg.clockAccent, 'violet');
+  assert.deepStrictEqual(cfg.hiddenGroups, [a.id]);
+  assert.deepStrictEqual(Object.keys(cfg.background).sort(), ['type', 'value']);
+  assert.strictEqual(cfg.background.value.length, 500, 'the background is checked as when saved');
+});
