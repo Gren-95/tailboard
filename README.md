@@ -67,9 +67,28 @@ volumes:
 | `AUTH_USER`    | _(unset)_            | Login username - auth disabled when blank        |
 | `AUTH_PASS`    | _(unset)_            | Login password - auth disabled when blank        |
 | `AUTH_PROXY_HEADER`    | _(unset)_    | Header an SSO proxy sets to the signed-in user, e.g. `Remote-User` - see below |
-| `AUTH_TRUSTED_PROXIES` | _(unset)_    | Comma-separated IPs/CIDRs the proxy connects from; the header is ignored from anywhere else |
-| `AUTH_PROXY_USERS`     | _(unset)_    | Optional comma-separated allow-list of proxy users; blank = any user the proxy names |
-| `AUTH_ADMINS`          | _(unset)_    | Comma-separated proxy users who can edit; everyone else is read-only. Blank = every signed-in user is an admin |
+| `AUTH_GROUPS_HEADER`   | _(unset)_    | Header the proxy sets to the user's groups, e.g. `Remote-Groups` (comma-separated) |
+| `AUTH_PROXY_LOGOUT_URL` | _(unset)_   | The SSO portal's logout page, e.g. `https://auth.example.com/logout`: gives proxy users a *Sign out* item |
+| `AUTH_TRUSTED_PROXIES` | _(unset)_    | Comma-separated IPs/CIDRs the proxy connects from; its headers are ignored from anywhere else |
+| `AUTH_PROXY_USERS`     | _(unset)_    | Who may sign in, by name (any method). Blank, with `AUTH_GROUPS` blank too = anyone who signs in |
+| `AUTH_GROUPS`          | _(unset)_    | Who may sign in, by group (any method) |
+| `AUTH_ADMINS`          | _(unset)_    | Who can edit, by name; everyone else is read-only. Blank, with `AUTH_ADMIN_GROUPS` blank too = everyone signed in |
+| `AUTH_ADMIN_GROUPS`    | _(unset)_    | Who can edit, by group |
+| `LDAP_URL`             | _(unset)_    | LDAP server for the login form, e.g. `ldap://lldap:3890` or `ldaps://...` - see below |
+| `LDAP_BASE_DN`         | _(unset)_    | Where to look for people, e.g. `dc=example,dc=com` |
+| `LDAP_BIND_DN`         | _(unset)_    | A read-only service account that finds people, e.g. `uid=tailboard,ou=people,dc=example,dc=com` |
+| `LDAP_BIND_PASSWORD`   | _(unset)_    | Its password |
+| `LDAP_USER_FILTER`     | `(&(objectClass=person)(uid={username}))` | How to find someone; `{username}` is filled in, escaped |
+| `LDAP_USERNAME_ATTRIBUTE` | `uid`     | The attribute that is their name in Tailboard |
+| `LDAP_GROUP_ATTRIBUTE` | `memberOf`   | The attribute listing their groups (each group's first DN part is its name) |
+| `OIDC_ISSUER`          | _(unset)_    | OpenID Connect provider, e.g. `https://auth.example.com` - see below |
+| `OIDC_CLIENT_ID`       | _(unset)_    | The client registered there |
+| `OIDC_CLIENT_SECRET`   | _(unset)_    | Its secret (blank for a public client) |
+| `OIDC_REDIRECT_URL`    | _(unset)_    | `https://<tailboard>/login/oidc/callback`, registered with the provider |
+| `OIDC_SCOPES`          | `openid profile email groups` | Scopes asked for |
+| `OIDC_USERNAME_CLAIM`  | `preferred_username` | Claim that is the user's name |
+| `OIDC_GROUPS_CLAIM`    | `groups`     | Claim that lists their groups (read from userinfo when the ID token leaves it out) |
+| `OIDC_NAME`            | `single sign-on` | Shown on the button: "Sign in with ..." |
 | `SPLIT_LINKS`  | `false`              | Enable per-link **Mobile URL** - see below       |
 
 ## SSO via an auth proxy
@@ -91,12 +110,75 @@ asking for its own password:
   proxy removes any copy of the header sent by the browser.
 - With proxy auth alone (no `AUTH_USER`/`AUTH_PASS`), requests without a trusted header get
   401 and are not offered a login form.
-- Proxy users don't see *Sign out*; they sign out at the SSO portal.
+- Proxy users sign out at the SSO portal. Set `AUTH_PROXY_LOGOUT_URL` to its logout page
+  (Authelia: `https://auth.example.com/logout`) and the menu gets a *Sign out* item that goes there.
+
+## Groups from the proxy
+
+Most SSO proxies send the user's groups too (Authelia and Authentik: `Remote-Groups`).
+With `AUTH_GROUPS_HEADER`, groups decide who gets in and who can edit, so adding someone
+to a group in your directory (LLDAP, Active Directory, Keycloak...) is all it takes:
+
+```yaml
+    environment:
+      - AUTH_PROXY_HEADER=Remote-User
+      - AUTH_GROUPS_HEADER=Remote-Groups
+      - AUTH_TRUSTED_PROXIES=172.18.0.1/32
+      - AUTH_GROUPS=tailboard               # who may use it
+      - AUTH_ADMIN_GROUPS=tailboard_admin   # who may edit
+```
+
+## LDAP login (LLDAP and others)
+
+Without a proxy, the login form can check names and passwords against an LDAP directory.
+Tailboard finds the person with a read-only service account, then signs in as them with
+the password typed, so it never stores passwords. Their groups come from `memberOf`.
+
+```yaml
+    environment:
+      - LDAP_URL=ldap://lldap:3890
+      - LDAP_BASE_DN=dc=example,dc=com
+      - LDAP_BIND_DN=uid=tailboard,ou=people,dc=example,dc=com   # in LLDAP: a user in lldap_strict_readonly
+      - LDAP_BIND_PASSWORD=...
+      - AUTH_GROUPS=tailboard
+      - AUTH_ADMIN_GROUPS=tailboard_admin
+```
+
+- Use `ldaps://` (or a private network) where the password would otherwise cross a network
+  in the clear.
+- A wrong name and a wrong password get the same answer. Five wrong tries in 15 minutes
+  from one address make it wait.
+- `AUTH_USER`/`AUTH_PASS` still work in the same form, as the owner's fallback.
+
+## OpenID Connect login
+
+Tailboard can also sign people in through an identity provider (Authelia, Authentik,
+Keycloak, Pocket ID, Kanidm...): the login page gets a **Sign in with ...** button.
+
+```yaml
+    environment:
+      - OIDC_ISSUER=https://auth.example.com
+      - OIDC_CLIENT_ID=tailboard
+      - OIDC_CLIENT_SECRET=...
+      - OIDC_REDIRECT_URL=https://tailboard.example.com/login/oidc/callback
+      - OIDC_NAME=Authelia
+      - AUTH_GROUPS=tailboard
+      - AUTH_ADMIN_GROUPS=tailboard_admin
+```
+
+- The code flow with PKCE, a state tied to the browser, and a nonce; the ID token's
+  signature, issuer, audience and expiry are checked by `openid-client`. After that the
+  session is Tailboard's own.
+- Register the client with `client_secret_basic` and the redirect URL above, and the
+  `groups` scope.
+
+Setting `LDAP_URL` or `OIDC_ISSUER` without `AUTH_GROUPS` or `AUTH_PROXY_USERS` lets in
+everyone the directory or provider knows; the server log warns about it.
 
 ## Multiple users & sharing
 
-With proxy auth you can let several people use one dashboard. List the users who may
-edit in `AUTH_ADMINS`; everyone else the proxy lets in is a **viewer**:
+Several people can use one dashboard. List who may edit in `AUTH_ADMINS` or
+`AUTH_ADMIN_GROUPS`; everyone else who signs in is a **viewer**:
 
 ```yaml
     environment:
@@ -110,8 +192,9 @@ edit in `AUTH_ADMINS`; everyone else the proxy lets in is a **viewer**:
 - Viewers get a read-only dashboard: no edit mode, no settings, no import/export. Their
   theme, view mode and collapsed groups are remembered in their own browser.
 - Nothing is shared by default. In edit mode, the group, link and widget editors have a
-  **Visible to** control: *Only admins*, *Everyone*, or *Specific users* (the users from
-  `AUTH_PROXY_USERS` who aren't admins, or any name you type).
+  **Visible to** control: *Only admins*, *Everyone*, or *Specific people or groups*. It
+  offers everyone who has signed in before and their groups (kept in `users.json` next to
+  the config), and any name or group you type.
 - A link set to *Same as group* follows its group. A link shared on its own also shows its
   group to those users, containing just the links they can see.
 - Shared items show a small people icon in edit mode (a lock means "only admins" inside a
@@ -119,7 +202,8 @@ edit in `AUTH_ADMINS`; everyone else the proxy lets in is a **viewer**:
 - Clock and weather are dashboard-wide and show for everyone; the weather API key is never
   sent to viewers.
 
-Leaving `AUTH_ADMINS` unset keeps the old behaviour: every signed-in user can edit.
+Leaving `AUTH_ADMINS` and `AUTH_ADMIN_GROUPS` unset keeps the old behaviour: every
+signed-in user can edit.
 
 ## Split Links (desktop / mobile)
 

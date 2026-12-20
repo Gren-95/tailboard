@@ -461,9 +461,12 @@ async function saveConfigPatch(patch) {
 
 function applyAuthUi() {
   const a = state.auth || {};
-  // Sign-out only makes sense for password sessions; proxy users sign out at their SSO portal.
-  document.getElementById('menuLogout').classList.toggle('hidden', !a.enabled);
-  document.getElementById('menuLogoutSep').classList.toggle('hidden', !a.enabled);
+  // Tailboard's own sessions sign out at /logout; proxy users at their SSO portal, when the
+  // server knows its logout page (AUTH_PROXY_LOGOUT_URL).
+  const logout = document.getElementById('menuLogout');
+  if (a.logoutUrl) logout.href = a.logoutUrl;
+  logout.classList.toggle('hidden', !a.logoutUrl);
+  document.getElementById('menuLogoutSep').classList.toggle('hidden', !a.logoutUrl);
 }
 
 async function reload() {
@@ -1952,19 +1955,22 @@ function mkBtn(label, title, cls, handler) {
 }
 
 // ─── Sharing controls (admins) ────────────────────────────────────────────────
-// share: absent → admins only, { all: true } → everyone, { users: [...] } → those
-// users. Links may also be absent (inherit the group) or { users: [] } (admins only
-// inside a shared group).
+// share: absent → admins only, { all: true } → everyone, { users: [...], groups: [...] }
+// → those users and members of those groups. Links may also be absent (inherit the group)
+// or { users: [] } (admins only inside a shared group).
+
+const sharedWith = share => [...((share && share.users) || []), ...((share && share.groups) || []).map(g => `group ${g}`)];
 
 function shareSummary(share) {
   if (!share) return 'Only admins';
   if (share.all) return 'Everyone';
-  return (share.users && share.users.length) ? share.users.join(', ') : 'Only admins';
+  const who = sharedWith(share);
+  return who.length ? who.join(', ') : 'Only admins';
 }
 
 /** Small icon marking a shared item in edit mode; hover shows who can see it. */
 function mkShareBadge(share, cls) {
-  const restricted = !share.all && !(share.users && share.users.length);
+  const restricted = !share.all && !sharedWith(share).length;
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   svg.setAttribute('class', cls);
   svg.setAttribute('fill', 'currentColor');
@@ -1996,11 +2002,11 @@ function mkShareControl(share, forLink) {
   const select = document.createElement('select');
   select.className = `w-full px-3 py-2 rounded-lg text-sm border ${b.card} ${b.text} focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-all`;
   const modes = forLink
-    ? [['inherit', 'Same as group'], ['admins', 'Only admins'], ['all', 'Everyone'], ['users', 'Specific users']]
-    : [['admins', 'Only admins'], ['all', 'Everyone'], ['users', 'Specific users']];
+    ? [['inherit', 'Same as group'], ['admins', 'Only admins'], ['all', 'Everyone'], ['users', 'Specific people or groups']]
+    : [['admins', 'Only admins'], ['all', 'Everyone'], ['users', 'Specific people or groups']];
   const current = !share ? (forLink ? 'inherit' : 'admins')
     : share.all ? 'all'
-    : (share.users && share.users.length) ? 'users' : 'admins';
+    : sharedWith(share).length ? 'users' : 'admins';
   modes.forEach(([val, text]) => {
     const opt = document.createElement('option');
     opt.value = val;
@@ -2010,10 +2016,25 @@ function mkShareControl(share, forLink) {
   });
   wrap.appendChild(select);
 
-  // Known users from AUTH_PROXY_USERS, plus anyone the item is already shared with.
+  // Known people and groups (everyone who signed in, and the allow-lists), plus anyone
+  // the item is already shared with.
   const known = [...new Set([...(state.auth.users || []), ...((share && share.users) || [])])];
+  const knownGroups = [...new Set([...(state.auth.shareGroups || []), ...((share && share.groups) || [])])];
   const usersBox = document.createElement('div');
   usersBox.className = 'mt-2 flex flex-col gap-1.5';
+  const mkCheck = (name, checked, text) => {
+    const row = document.createElement('label');
+    row.className = `flex items-center gap-2 text-sm cursor-pointer ${b.text}`;
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.className = 'rounded';
+    cb.value = name;
+    cb.checked = checked;
+    row.appendChild(cb);
+    row.appendChild(document.createTextNode(text));
+    usersBox.appendChild(row);
+    return cb;
+  };
   const checks = known.map(name => {
     const row = document.createElement('label');
     row.className = `flex items-center gap-2 text-sm cursor-pointer ${b.text}`;
@@ -2029,6 +2050,9 @@ function mkShareControl(share, forLink) {
   });
   const otherInput = mkInput('', known.length ? 'Other users (comma-separated)' : 'Usernames (comma-separated)', b);
   usersBox.appendChild(otherInput);
+  const groupChecks = knownGroups.map(g => mkCheck(g, !!(share && share.groups && share.groups.includes(g)), `Group: ${g}`));
+  const otherGroups = mkInput('', knownGroups.length ? 'Other groups (comma-separated)' : 'Groups (comma-separated)', b);
+  usersBox.appendChild(otherGroups);
   wrap.appendChild(usersBox);
 
   const hint = document.createElement('p');
@@ -2046,10 +2070,12 @@ function mkShareControl(share, forLink) {
     const mode = select.value;
     if (mode === 'inherit') return null;
     if (mode === 'all') return { all: true };
-    const users = mode === 'users' ? [...new Set([
-      ...checks.filter(c => c.checked).map(c => c.value),
-      ...otherInput.value.split(',').map(u => u.trim()).filter(Boolean),
+    const pick = (boxes, input) => mode === 'users' ? [...new Set([
+      ...boxes.filter(c => c.checked).map(c => c.value),
+      ...input.value.split(',').map(u => u.trim()).filter(Boolean),
     ])] : [];
+    const users = pick(checks, otherInput), groups = pick(groupChecks, otherGroups);
+    if (groups.length) return { users, groups };
     if (users.length) return { users };
     // Nobody picked → admins only. Links need that spelled out, else they'd inherit.
     return forLink ? { users: [] } : null;
