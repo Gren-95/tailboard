@@ -24,52 +24,20 @@ const AUTH_USER = (process.env.AUTH_USER || '').trim();
 const AUTH_PASS = (process.env.AUTH_PASS || '').trim();
 const PASSWORD_AUTH = !!(AUTH_USER && AUTH_PASS);
 
-// ─── Proxy auth (optional) ────────────────────────────────────────────────────
-// Behind an SSO proxy (Authelia, Authentik, oauth2-proxy...) that puts the logged-in
-// user in a header, trust that header instead of asking for the password again.
-// The header is only believed when the request comes from AUTH_TRUSTED_PROXIES, and
-// (if set) only for the users in AUTH_PROXY_USERS. The proxy must strip any copy of
-// the header sent by clients.
-const AUTH_PROXY_HEADER = (process.env.AUTH_PROXY_HEADER || '').trim().toLowerCase();
-const AUTH_PROXY_USERS = new Set((process.env.AUTH_PROXY_USERS || '')
-  .split(',').map(u => u.trim()).filter(Boolean));
-const trustedProxies = new net.BlockList();
-let trustedProxyCount = 0;
-for (const entry of (process.env.AUTH_TRUSTED_PROXIES || '').split(',').map(e => e.trim()).filter(Boolean)) {
-  const [addr, bits] = entry.split('/');
-  const type = net.isIPv6(addr) ? 'ipv6' : 'ipv4';
-  if (!net.isIP(addr)) { console.warn(`AUTH_TRUSTED_PROXIES: ignoring "${entry}"`); continue; }
-  trustedProxies.addSubnet(addr, bits ? Number(bits) : (type === 'ipv6' ? 128 : 32), type);
-  trustedProxyCount++;
-}
-const PROXY_AUTH = !!(AUTH_PROXY_HEADER && trustedProxyCount);
-if (AUTH_PROXY_HEADER && !trustedProxyCount) {
-  console.warn('AUTH_PROXY_HEADER is set but AUTH_TRUSTED_PROXIES is empty; proxy auth stays off');
-}
-const AUTH_ENABLED = PASSWORD_AUTH || PROXY_AUTH;
-
-// ─── Roles (optional) ─────────────────────────────────────────────────────────
-// AUTH_ADMINS lists the proxy users allowed to edit. Everyone else who gets in is a
-// read-only viewer that only sees what was shared with them. Unset/empty keeps the
-// old behaviour: every signed-in user is an admin. The password-login user is
-// always an admin.
-const AUTH_ADMINS = new Set((process.env.AUTH_ADMINS || '')
-  .split(',').map(u => u.trim()).filter(Boolean));
+// ─── Sign-in methods and roles ────────────────────────────────────────────────
+// Besides the shared password above: a login proxy's headers (AUTH_PROXY_HEADER), an LDAP
+// directory such as LLDAP (LDAP_URL), or an OpenID Connect provider (OIDC_ISSUER). All of
+// them end in the same { name, groups } identity; src/identity.js says who gets in and who
+// may edit (AUTH_PROXY_USERS / AUTH_GROUPS, AUTH_ADMINS / AUTH_ADMIN_GROUPS).
+const identity = require('./identity');
+const PROXY_AUTH = identity.PROXY;
+const FORM_AUTH = PASSWORD_AUTH || identity.LDAP_ON;          // the username/password form
+const SESSION_AUTH = FORM_AUTH || identity.OIDC_ON;            // ways that end in our own session
+const AUTH_ENABLED = SESSION_AUTH || PROXY_AUTH;
 // Sharing only means something when some users can end up as viewers.
-const SHARING_ENABLED = PROXY_AUTH && AUTH_ADMINS.size > 0;
-
-/** The user named by a trusted proxy, or null. */
-function proxyUser(req) {
-  if (!PROXY_AUTH) return null;
-  let addr = req.socket.remoteAddress || '';
-  if (addr.startsWith('::ffff:')) addr = addr.slice(7);  // IPv4-mapped IPv6
-  const type = net.isIPv6(addr) ? 'ipv6' : 'ipv4';
-  if (!net.isIP(addr) || !trustedProxies.check(addr, type)) return null;
-  const user = String(req.headers[AUTH_PROXY_HEADER] || '').trim();
-  if (!user) return null;
-  if (AUTH_PROXY_USERS.size && !AUTH_PROXY_USERS.has(user)) return null;
-  return user;
-}
+const SHARING_ENABLED = AUTH_ENABLED && identity.ROLES;
+// Where proxy users sign out: the SSO portal's logout page, e.g. https://auth.example.com/logout.
+const PROXY_LOGOUT_URL = /^https?:\/\//i.test((process.env.AUTH_PROXY_LOGOUT_URL || '').trim()) ? process.env.AUTH_PROXY_LOGOUT_URL.trim() : '';
 
 // ─── Split links (optional) ───────────────────────────────────────────────────
 // When SPLIT_LINKS is on, each link may carry a second `mobileUrl` used instead of
@@ -88,14 +56,70 @@ function safeEq(a, b) {
 const SESSION_COOKIE  = 'tbsession';
 const SESSION_MAX_AGE = 7 * 24 * 60 * 60; // seconds — 7 days
 
-/** token → expiry epoch ms */
+/** token → { exp: expiry epoch ms, user: { name, groups, via, password? } } */
 const sessions = new Map();
+/** flow id → what an OpenID Connect sign in keeps for the way back, for 10 minutes */
+const oidcFlows = new Map();
+const FLOW_COOKIE = 'tbflow';
 
-// Prune expired sessions hourly
+// Prune expired sessions and sign-ins hourly
 setInterval(() => {
   const now = Date.now();
-  for (const [tok, exp] of sessions) { if (exp < now) sessions.delete(tok); }
+  for (const [tok, s] of sessions) { if (s.exp < now) sessions.delete(tok); }
+  for (const [id, f] of oidcFlows) { if (f.exp < now) oidcFlows.delete(id); }
 }, 3_600_000);
+
+/** The signed-in user of a session cookie, or null. */
+function sessionUser(req) {
+  const tok = getCookie(req, SESSION_COOKIE);
+  const s = tok && sessions.get(tok);
+  return (s && s.exp > Date.now()) ? s.user : null;
+}
+
+/** Only over HTTPS when the page came over it (directly, or through a trusted proxy). */
+function secureFlag(req) {
+  return (req.secure || String(req.headers['x-forwarded-proto'] || '') === 'https') ? '; Secure' : '';
+}
+
+/** Starts a session for someone and returns its Set-Cookie value. Lax, so it is sent on the
+ *  way back from an identity provider; changes are JSON API calls other sites cannot send. */
+function startSession(req, user) {
+  const token = randomBytes(32).toString('hex');
+  sessions.set(token, { exp: Date.now() + SESSION_MAX_AGE * 1000, user });
+  remember(user);
+  return `${SESSION_COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_MAX_AGE}${secureFlag(req)}`;
+}
+
+// ─── People seen, for the share picker ────────────────────────────────────────
+// Names and groups of everyone who signed in, kept next to the config, so admins can
+// share with them without typing names.
+const SEEN_FILE = path.join(path.dirname(DATA_FILE), 'users.json');
+let seen = {};
+try { seen = JSON.parse(fs.readFileSync(SEEN_FILE, 'utf8')) || {}; } catch (_) { seen = {}; }
+function remember(user) {
+  if (!user || !user.name || user.password) return;
+  const groups = [...(user.groups || [])].sort();
+  const known = seen[user.name];
+  if (known && JSON.stringify(known.groups) === JSON.stringify(groups)) return;
+  seen[user.name] = { groups };
+  try { fs.writeFileSync(SEEN_FILE, JSON.stringify(seen, null, 2)); } catch (e) { console.warn('users.json:', e.message); }
+}
+
+// ─── Failed sign-ins ──────────────────────────────────────────────────────────
+// Five wrong tries in 15 minutes from one address, and that address waits.
+const LOGIN_TRIES = 5, LOGIN_WINDOW = 15 * 60 * 1000;
+const failures = new Map();
+function resting(req) {
+  const ip = req.socket.remoteAddress || '';
+  const now = Date.now();
+  const recent = (failures.get(ip) || []).filter(t => now - t < LOGIN_WINDOW);
+  failures.set(ip, recent);
+  return recent.length >= LOGIN_TRIES;
+}
+function failed(req) {
+  const ip = req.socket.remoteAddress || '';
+  failures.set(ip, [...(failures.get(ip) || []), Date.now()]);
+}
 
 function getCookie(req, name) {
   for (const chunk of (req.headers.cookie || '').split(';')) {
@@ -108,27 +132,29 @@ function getCookie(req, name) {
 
 function isAuthenticated(req) {
   if (!AUTH_ENABLED) return true;
-  if (proxyUser(req)) return true;
-  if (!PASSWORD_AUTH) return false;
-  const tok = getCookie(req, SESSION_COOKIE);
-  const exp = tok && sessions.get(tok);
-  return !!(exp && exp > Date.now());
+  return !!(identity.fromProxy(req) || sessionUser(req));
 }
 
 /**
- * Who is making the request: { name, admin }. Proxy identity wins over a session
- * cookie, matching isAuthenticated(). Without auth everyone is an admin.
+ * Who is making the request: { name, groups, admin, via }. A proxy's identity wins over a
+ * session cookie, matching isAuthenticated(). Without auth everyone is an admin.
  * Only meaningful for requests that already passed the auth middleware.
  */
 function requestUser(req) {
   if (req._tbUser) return req._tbUser;
   let u;
-  const viaProxy = proxyUser(req);
-  if (!AUTH_ENABLED)  u = { name: null, admin: true };
-  else if (viaProxy)  u = { name: viaProxy, admin: !AUTH_ADMINS.size || AUTH_ADMINS.has(viaProxy) };
-  else                u = { name: AUTH_USER || null, admin: true };  // password session
+  if (!AUTH_ENABLED) u = { name: null, groups: [], admin: true, via: null };
+  else {
+    const id = identity.fromProxy(req) || sessionUser(req);
+    if (id && id.via === 'proxy') remember(id);
+    u = id ? { name: id.name, groups: id.groups || [], admin: identity.isAdmin(id), via: id.via } : { name: null, groups: [], admin: false, via: null };
+  }
   req._tbUser = u;
   return u;
+}
+
+function escapeHtml(v) {
+  return String(v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
 function loginHtml(errorMsg) {
@@ -153,6 +179,9 @@ function loginHtml(errorMsg) {
     button{width:100%;padding:.7rem;background:#6366f1;color:#fff;font-size:.9rem;font-weight:600;border:none;border-radius:.5rem;cursor:pointer;transition:background .15s;letter-spacing:.01em}
     button:hover{background:#4f46e5}
     button:active{background:#4338ca}
+    .sso{display:block;text-align:center;text-decoration:none;padding:.7rem;background:#292524;border:1px solid #44403c;color:#f5f5f4;font-size:.9rem;font-weight:600;border-radius:.5rem}
+    .sso:hover{border-color:#6366f1}
+    .or{color:#78716c;font-size:.8rem;text-align:center;margin:1rem 0}
   </style>
 </head>
 <body>
@@ -160,49 +189,107 @@ function loginHtml(errorMsg) {
     <h1>Tailboard</h1>
     <p class="sub">Sign in to continue</p>
     ${errBlock}
-    <form method="POST" action="/login" autocomplete="on">
+    ${identity.OIDC_ON ? `<a class="sso" href="/login/oidc">Sign in with ${escapeHtml(identity.OIDC_NAME)}</a>` : ''}
+    ${identity.OIDC_ON && FORM_AUTH ? '<p class="or">or</p>' : ''}
+    ${FORM_AUTH ? `<form method="POST" action="/login" autocomplete="on">
       <label for="u">Username</label>
       <input id="u" name="username" type="text" autocomplete="username" autofocus required>
       <label for="p">Password</label>
       <input id="p" name="password" type="password" autocomplete="current-password" required>
       <button type="submit">Sign in</button>
-    </form>
+    </form>` : ''}
   </div>
 </body>
 </html>`;
 }
 
 // Login / logout routes registered BEFORE auth middleware so they're always reachable
+function sendLogin(res, status, message) {
+  res.status(status).setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(loginHtml(message ? escapeHtml(message) : ''));
+}
+
 app.get('/login', (req, res) => {
   if (!AUTH_ENABLED || isAuthenticated(req)) return res.redirect('/');
-  if (!PASSWORD_AUTH) {
+  if (!SESSION_AUTH) {
     return res.status(401).type('text/plain').send('Not signed in. Tailboard expects you to sign in through your login proxy.');
   }
-  res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  res.send(loginHtml(''));
+  sendLogin(res, 200, '');
 });
 
-app.post('/login', express.urlencoded({ extended: false }), (req, res) => {
-  if (!PASSWORD_AUTH) return res.redirect('/login');
-  const u = String(req.body.username || '');
+app.post('/login', express.urlencoded({ extended: false }), async (req, res) => {
+  if (!FORM_AUTH) return res.redirect('/login');
+  if (resting(req)) return sendLogin(res, 429, 'Too many tries. Wait a few minutes and try again.');
+  const u = String(req.body.username || '').trim();
   const p = String(req.body.password || '');
-  if (safeEq(u, AUTH_USER) && safeEq(p, AUTH_PASS)) {
-    const token = randomBytes(32).toString('hex');
-    sessions.set(token, Date.now() + SESSION_MAX_AGE * 1000);
-    res.setHeader('Set-Cookie',
-      `${SESSION_COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_MAX_AGE}`);
+  // The shared password first: the owner's login, always an admin.
+  if (PASSWORD_AUTH && safeEq(u, AUTH_USER) && safeEq(p, AUTH_PASS)) {
+    res.setHeader('Set-Cookie', startSession(req, { name: AUTH_USER, groups: [], via: 'password', password: true }));
     return res.redirect('/');
   }
-  res.setHeader('Content-Type', 'text/html; charset=utf-8');
-  res.send(loginHtml('Invalid username or password.'));
+  if (identity.LDAP_ON && u.length <= 128) {
+    try {
+      const id = await identity.ldapLogin(u, p);
+      if (id && identity.isAllowed(id)) {
+        res.setHeader('Set-Cookie', startSession(req, id));
+        return res.redirect('/');
+      }
+    } catch (e) {
+      console.error('LDAP login:', e.message);
+      return sendLogin(res, 502, 'The directory did not answer. Try again in a moment.');
+    }
+  }
+  failed(req);
+  sendLogin(res, 401, 'Invalid username or password.');
+});
+
+// OpenID Connect: off to the provider with state, nonce and a PKCE verifier kept here, and
+// tied to this browser by a short cookie; back with a code that becomes our own session.
+app.get('/login/oidc', async (req, res) => {
+  if (!identity.OIDC_ON) return res.redirect('/login');
+  try {
+    const { url, flow } = await identity.oidcStart();
+    const id = randomBytes(24).toString('hex');
+    oidcFlows.set(id, { ...flow, exp: Date.now() + 10 * 60 * 1000 });
+    res.setHeader('Set-Cookie', `${FLOW_COOKIE}=${id}; HttpOnly; SameSite=Lax; Path=/; Max-Age=600${secureFlag(req)}`);
+    res.redirect(url);
+  } catch (e) {
+    console.error('OIDC start:', e.message);
+    sendLogin(res, 502, 'The sign-in provider did not answer. Try again in a moment.');
+  }
+});
+
+app.get('/login/oidc/callback', async (req, res) => {
+  if (!identity.OIDC_ON) return res.redirect('/login');
+  const flowId = getCookie(req, FLOW_COOKIE);
+  const flow = flowId && oidcFlows.get(flowId);
+  if (flowId) oidcFlows.delete(flowId);
+  const clear = `${FLOW_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`;
+  if (!flow || flow.exp < Date.now()) {
+    res.setHeader('Set-Cookie', clear);
+    return sendLogin(res, 400, 'That sign-in was started elsewhere or too long ago. Start it again.');
+  }
+  try {
+    const id = await identity.oidcFinish(req.query, flow);
+    if (!id) {
+      res.setHeader('Set-Cookie', clear);
+      return sendLogin(res, 403, 'You are signed in there, but not allowed to use Tailboard.');
+    }
+    res.setHeader('Set-Cookie', [clear, startSession(req, id)]);
+    res.redirect('/');
+  } catch (e) {
+    console.error('OIDC callback:', e.message);
+    res.setHeader('Set-Cookie', clear);
+    sendLogin(res, 400, 'Signing in did not work. Start it again.');
+  }
 });
 
 app.get('/logout', (req, res) => {
-  if (!PASSWORD_AUTH) return res.redirect('/');
+  if (!SESSION_AUTH) return res.redirect('/');
   const tok = getCookie(req, SESSION_COOKIE);
   if (tok) sessions.delete(tok);
-  res.setHeader('Set-Cookie',
-    `${SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`);
   res.redirect('/login');
 });
 
@@ -300,7 +387,7 @@ function findGroup(cfg, groupId) {
 // Groups, links and widget items may carry `share`:
 //   absent            → admins only
 //   { all: true }     → every signed-in user
-//   { users: [...] }  → those users (plus admins)
+//   { users: [...], groups: [...] } → those users and members of those groups (plus admins)
 // A link without its own `share` inherits its group's; a link's own `share` may
 // widen (or, with { users: [] }, narrow) what the group allows.
 
@@ -314,12 +401,14 @@ const WIDGET_KINDS = ['notes', 'feeds', 'iframes', 'countdowns', 'calendars'];
 function sanitizeShare(v, keepEmpty) {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
   if (v.all === true) return { all: true };
-  if (!Array.isArray(v.users)) return null;
-  const users = [...new Set(v.users
+  if (!Array.isArray(v.users) && !Array.isArray(v.groups)) return null;
+  const names = (a) => [...new Set((Array.isArray(a) ? a : [])
     .filter(u => typeof u === 'string')
     .map(u => u.trim().slice(0, 64))
     .filter(Boolean))].slice(0, 200);
-  return (users.length || keepEmpty) ? { users } : null;
+  const users = names(v.users), groups = names(v.groups);
+  if (!users.length && !groups.length && !keepEmpty) return null;
+  return groups.length ? { users, groups } : { users };
 }
 
 /** Copy body.share onto target if the body mentions it (null/invalid removes it). */
@@ -343,10 +432,13 @@ function sanitizeConfigShares(cfg) {
   for (const kind of WIDGET_KINDS) for (const w of cfg[kind] || []) fix(w, false);
 }
 
+/** Whether a share lets this user ({ name, groups }) see the item. */
 function shareAllows(share, user) {
   if (!share || typeof share !== 'object') return false;
   if (share.all === true) return true;
-  return !!user && Array.isArray(share.users) && share.users.includes(user);
+  if (!user || !user.name) return false;
+  if (Array.isArray(share.users) && share.users.includes(user.name)) return true;
+  return Array.isArray(share.groups) && (user.groups || []).some(g => share.groups.includes(g));
 }
 
 function linkVisible(link, group, user) {
@@ -386,7 +478,7 @@ function viewerConfig(cfg, user) {
 function configFor(req) {
   const cfg = loadConfig();
   const u = requestUser(req);
-  return u.admin ? cfg : viewerConfig(cfg, u.name);
+  return u.admin ? cfg : viewerConfig(cfg, u);
 }
 
 // ─── Service status ───────────────────────────────────────────────────────────
@@ -500,19 +592,27 @@ app.get('/api/status', (req, res) => {
 });
 
 app.get('/api/auth', (req, res) => {
-  const viaProxy = proxyUser(req);
-  // `enabled` drives the Sign-out menu item, which only makes sense for password sessions;
-  // proxy users sign out at their SSO portal.
-  const { admin } = requestUser(req);
+  const u = requestUser(req);
+  // Known viewers and groups for the share picker: everyone who signed in, plus the
+  // configured allow-lists (admins see everything anyway, so they are left out).
+  const people = new Set([...identity.ALLOWED_USERS, ...Object.keys(seen)]);
+  const viewers = [...people].filter(n => !identity.isAdmin({ name: n, groups: (seen[n] || {}).groups || [] })).sort();
+  const groups = new Set([...identity.ALLOWED_GROUPS, ...Object.values(seen).flatMap(x => x.groups || [])]);
+  for (const g of identity.ADMIN_GROUPS) groups.delete(g);
+  const sharing = u.admin && SHARING_ENABLED;
   res.json({
-    enabled: PASSWORD_AUTH && !viaProxy,
-    proxy: !!viaProxy,
-    user: viaProxy || null,
-    role: admin ? 'admin' : 'viewer',
-    // Whether the "Visible to" controls are worth showing, and the known
-    // non-admin users for the share picker (admins see everything anyway).
-    sharing: admin && SHARING_ENABLED,
-    users: (admin && SHARING_ENABLED) ? [...AUTH_PROXY_USERS].filter(u => !AUTH_ADMINS.has(u)) : [],
+    // The Sign-out menu item: our own sessions end at /logout; proxy users sign out at
+    // their SSO portal, when AUTH_PROXY_LOGOUT_URL names it.
+    enabled: !!u.via && u.via !== 'proxy',
+    logoutUrl: !u.via ? null : u.via === 'proxy' ? (PROXY_LOGOUT_URL || null) : '/logout',
+    proxy: u.via === 'proxy',
+    via: u.via,
+    user: u.name,
+    groups: u.groups,
+    role: u.admin ? 'admin' : 'viewer',
+    sharing,
+    users: sharing ? viewers : [],
+    shareGroups: sharing ? [...groups].sort() : [],
   });
 });
 

@@ -1,10 +1,10 @@
 # API
 
-All endpoints require authentication when `AUTH_USER`/`AUTH_PASS` or proxy auth (`AUTH_PROXY_HEADER` + `AUTH_TRUSTED_PROXIES`) are set.
+All endpoints require authentication when any sign-in method is set up: `AUTH_USER`/`AUTH_PASS`, proxy auth (`AUTH_PROXY_HEADER` + `AUTH_TRUSTED_PROXIES`), LDAP (`LDAP_URL`) or OpenID Connect (`OIDC_ISSUER`).
 
 ## Roles
 
-When `AUTH_ADMINS` is set, proxy users not listed in it are read-only **viewers**:
+When `AUTH_ADMINS` or `AUTH_ADMIN_GROUPS` is set, signed-in users not named there (or in none of those groups) are read-only **viewers**:
 
 - Every `PUT`, `POST` and `DELETE` endpoint, and `GET /api/config/export`, returns
   `403` for viewers.
@@ -14,9 +14,12 @@ When `AUTH_ADMINS` is set, proxy users not listed in it are read-only **viewers*
 - `GET /api/rss` and `GET /api/ical` only fetch URLs of feeds/calendars shared with the
   viewer (`403` otherwise).
 
-`GET /api/auth` returns `{ enabled, proxy, user, role, sharing, users }`: `role` is
-`admin` or `viewer`, `sharing` is true for admins when viewers can exist, and `users` lists
-the non-admin users from `AUTH_PROXY_USERS` (for the share picker; empty for viewers).
+`GET /api/auth` returns `{ enabled, logoutUrl, proxy, via, user, groups, role, sharing, users, shareGroups }`:
+`via` is how they signed in (`password`, `proxy`, `ldap` or `oidc`), `enabled` is true for
+Tailboard's own sessions, `logoutUrl` is where *Sign out* goes (`/logout`, the SSO portal's
+logout page from `AUTH_PROXY_LOGOUT_URL`, or null), `role` is `admin` or `viewer`, `sharing` is
+true for admins when viewers can exist, and `users` / `shareGroups` list the non-admin
+people and the groups known so far (for the share picker; empty for viewers).
 
 | Method | Path                              | Description                          |
 |--------|-----------------------------------|--------------------------------------|
@@ -70,6 +73,7 @@ optional `share` field on create/update and in imported configs:
 | _(absent)_ or `null`      | Admins only                      |
 | `{ "all": true }`         | Every signed-in user             |
 | `{ "users": ["alice"] }`  | Those users (admins always see everything) |
+| `{ "users": [], "groups": ["family"] }` | Members of those groups, plus any users listed |
 
 A link without its own `share` inherits its group's. A link's own `share` overrides the
 group's, and a group with no visible share is still shown to a user (containing only those

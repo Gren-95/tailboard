@@ -29,7 +29,7 @@ RUN apk add --no-cache su-exec
 COPY package.json .
 RUN npm install --omit=dev
 
-COPY src/server.js src/server.js
+COPY src/server.js src/identity.js src/
 COPY --from=builder /app/src/public src/public
 COPY entrypoint.sh /entrypoint.sh
 
